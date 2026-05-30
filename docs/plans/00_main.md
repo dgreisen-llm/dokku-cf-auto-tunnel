@@ -41,6 +41,16 @@ provisioning); the email/Workers/R2 surface DockFlare bundles.
   (e.g. a public website), not a footgun to hide — but the command surface makes
   choosing it explicit rather than easy to fall into.
 
+**Transitions normalize through `none`.** The three orchestrators
+(`expose_private`, `expose_public`, `teardown`) are each defined for a host that
+starts at `none`. Moving directly between two *exposed* states is therefore
+**not** a special case in the orchestrators: `set` first runs `teardown` to bring
+the host to `none`, then runs the target orchestrator. This is what guarantees
+`private → public` actually *removes* the Access gate (rather than leaving a
+stale gate in place) and `public → private` actually *creates* one. `teardown`
+is idempotent and safe from any state, so the normalize-then-expose path is safe
+even if the stored state is stale.
+
 ### Architecture: how exposure works
 
 One tunnel, many ingress entries. Each exposed host is one ingress entry
@@ -72,6 +82,24 @@ host is reachable with no gate. So:
 
 All Cloudflare calls pin an explicit API version rather than implicit latest, to
 survive Cloudflare API changes — a published plugin will outlive at least one.
+
+### Rollback and partial-failure semantics
+
+The ordered exposure flows perform several side-effecting steps in sequence, so a
+mid-sequence failure must not leave a half-exposed host. Each orchestrator pushes
+every completed step onto an **undo stack** (a list of compensating actions —
+delete-access-app, remove-ingress-entry, remove-dns-route); on any step failure
+it **unwinds the stack in reverse**, running each compensating action, then
+surfaces the original error. This keeps rollback explicit and ordered rather than
+relying on `set -e` alone.
+
+Rollback is **best-effort but loud**: if a compensating action *itself* fails,
+the plugin does **not** silently continue. It stops unwinding and exits non-zero
+with a clear, specific message naming the resources that may still exist
+(`access app <id>`, `ingress entry for <host>`, `dns route <host>`) so the
+operator can finish cleanup by hand. The defined end state of a failed-rollback
+is therefore "reported partial state," never "silent dangling resource."
+`teardown` follows the same discipline in reverse order.
 
 ### Verified Cloudflare API facts (researched May 2026 — re-verify at build time)
 
@@ -114,7 +142,10 @@ live docs and pin fixtures to the *current* shapes before implementing.
   the record exists pointing elsewhere). This is stubbed as `cloudflared` in
   tests. The plugin owns the ingress file separately (next section); routing DNS
   and editing ingress are two distinct steps, consistent with the locally-
-  managed tunnel model.
+  managed tunnel model. When `cloudflared` reports the record already exists
+  pointing **elsewhere**, the plugin **fails loudly and never overwrites** a
+  foreign record — overwriting someone else's DNS is exactly the kind of
+  destructive surprise the narrow-scope stance rejects.
 - **Deny-by-default.** Access applications are deny-by-default: a user must match
   an Allow policy to enter. This is *why* the create-app-before-route ordering is
   safe for `private` — the gate denies all until the policy admits the household.
@@ -128,7 +159,10 @@ entry). Names are **not guaranteed unique** in Cloudflare — the resolver must
 **fail loudly** on more than one match, never silently pick the first. The
 default policy is stored in the plugin's env file as a **UUID directly**
 (resolved once, by the operator, at setup) to avoid a list call on every
-common-case invocation; friendly-name overrides are resolved on demand.
+common-case invocation; friendly-name overrides are resolved on demand. If that
+stored UUID has since been deleted in Cloudflare, the Access-app create call
+referencing it fails — the API-wrapper surfaces that error clearly rather than
+creating an app with no policy.
 
 ### State storage
 
@@ -154,6 +188,12 @@ The plugin is the **sole owner** of the tunnel ingress file at runtime. (This is
 the deliberate split agreed for the host: Ansible does one-time server
 provisioning and knows nothing about apps; the plugin owns all per-app exposure
 state imperatively.) Nothing else writes that file.
+
+"Sole owner" rules out *other* programs, but two concurrent
+`dokku remote-access:set` invocations could still race on the same
+read-modify-write. The plugin therefore serializes every ingress edit behind an
+**`flock`** on the ingress file, so add/remove are mutually exclusive even under
+concurrent commands.
 
 ### Plugin structure (idiomatic Dokku, testable)
 
@@ -231,7 +271,7 @@ Last completed commit: `<none yet>`
 - [ ] ci: add shellcheck static-analysis gate
 - [ ] ci: add GitHub + Forgejo test workflows
 - [ ] chore: add pre-commit hook running bats + shellcheck
-- [ ] **— CLAUDE REVIEW checkpoint (infra) —**
+- [ ] **— CLAUDE REVIEW checkpoint (infrastructure) —**
 - [ ] feat: credential + env-file loading [tdd]
 - [ ] feat: app-config state read/write helpers [tdd]
 - [ ] feat: resolve policy name to UUID [tdd]
@@ -244,8 +284,9 @@ Last completed commit: `<none yet>`
 - [ ] feat: remote-access:set command wrapper [tdd]
 - [ ] feat: remote-access:report command wrapper [tdd]
 - [ ] feat: post-delete teardown trigger [tdd]
-- [ ] **— CLAUDE REVIEW checkpoint (feature) —**
+- [ ] **— CLAUDE REVIEW checkpoint (feature complete) —**
 - [ ] docs: README, manual integration-test checklist, plugin-list note
+- [ ] **— CLAUDE REVIEW checkpoint (release docs) —**
 - [ ] **— HUMAN REVIEW checkpoint (release readiness) —**
 
 ---
@@ -412,6 +453,7 @@ step). DNS routing is via the `cloudflared` CLI, not the API. Tested with stubbe
    - `cf_create_access_app where api returns error expects a clear surfaced error`
    - `cf_delete_access_app where app id valid expects delete call with that id`
    - `cf_create_dns_route where hostname given expects cloudflared route dns called with tunnel + hostname`
+   - `cf_create_dns_route where the record already exists pointing elsewhere expects a loud refusal and no overwrite`
    - `cf_delete_dns_route where route exists expects the route removed`
    - `cf_api where any call runs expects the account-scoped v4 path`
    - `cf_api where any call runs expects the pinned api version in the url`
@@ -470,10 +512,12 @@ state. The ordering is the whole point — the test must fail if reversed.
    - `expose_private where no policy override given expects the default policy attached`
    - `expose_private where policy override given expects that policy resolved and attached`
    - `expose_private where access-app creation fails expects no ingress entry and no dns route created`
+   - `expose_private where ingress add fails expects the access app rolled back and no dns route`
    - `expose_private where dns route creation fails expects rollback of ingress and access app`
+   - `expose_private where dns fails and a rollback step also fails expects a clear partial-state error naming the leftover resources`
    - `expose_private where it succeeds expects state stored as private`
-2. `review` the *Cloudflare API call ordering* and *The three states* narrative
-   sections.
+2. `review` the *Cloudflare API call ordering*, *Rollback and partial-failure
+   semantics*, and *The three states* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
@@ -489,8 +533,8 @@ Public flow: add ingress → create DNS route, no Access gate; store state.
    - `expose_public where it succeeds expects no access application created`
    - `expose_public where dns route creation fails expects ingress rolled back`
    - `expose_public where it succeeds expects state stored as public`
-2. `review` the *The three states* and *Cloudflare API call ordering* narrative
-   sections.
+2. `review` the *The three states*, *Cloudflare API call ordering*, and
+   *Rollback and partial-failure semantics* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
@@ -509,8 +553,10 @@ starting state.
    - `teardown where app is public expects dns route and ingress removed and no access-app delete attempted`
    - `teardown where app is already none expects a no-op success`
    - `teardown where dns route removal fails expects ingress and access app left intact`
+   - `teardown where ingress removal fails after the dns route is removed expects a clear partial-state error and the access app left intact`
    - `teardown where it succeeds expects state cleared to none`
-2. `review` the *Cloudflare API call ordering* narrative section.
+2. `review` the *Cloudflare API call ordering* and *Rollback and partial-failure
+   semantics* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
@@ -521,12 +567,17 @@ starting state.
 
 The user-facing `dokku remote-access:set <app> <none|private|public>
 [--policy <name>]`: validate args, dispatch to the right orchestrator, report
-result. Thin wrapper over tested functions.
+result. When the app is already in an *exposed* state and the target is a
+*different* exposed state, `set` **normalizes through `none` first** (runs
+`teardown`, then the target orchestrator) so a gate is never left stale — see
+*The three states* → transitions. Thin wrapper over tested functions.
 
 1. `write failing tests`:
    - `set where state is private expects the private orchestrator invoked`
    - `set where state is public expects the public orchestrator invoked`
    - `set where state is none expects teardown invoked`
+   - `set where app is currently private and target is public expects teardown run before the public orchestrator`
+   - `set where app is currently public and target is private expects teardown run before the private orchestrator`
    - `set where state is unrecognised expects a usage error and no orchestration`
    - `set where app does not exist expects a clear error`
    - `set where --policy given with private expects that override passed through`
@@ -600,7 +651,18 @@ plugin list. *Untestable chore.*
 2. `implement the change`.
 3. `commit and then STOP for review`.
 
+> **— CLAUDE REVIEW checkpoint (release docs) —**
+> Review the README, the manual integration-test checklist, and the token-scope
+> claims before release. Run `claude -p "/cr"` (it self-discovers the current
+> commit and review index; no arguments needed), then WAIT for the review at
+> `/docs/reviews/{MM}_{commit_hash}.md`.
+>
+> **Resolve this review before the human checkpoint** (a human review is always
+> preceded by a resolved Claude review): read it carefully; if you disagree with
+> anything, write `/docs/reviews/{MM}_{commit_hash}_response.md`; for everything
+> you agree with, resolve it and commit with a conventional-commit message.
+
 > **— HUMAN REVIEW checkpoint (release readiness) —**
-> After the docs Claude review is resolved, STOP for a human review of overall
-> release readiness — token-scope claims, the manual-test checklist, and the
-> public-facing safety stance — before any public release/tagging.
+> With the release-docs Claude review resolved, STOP for a human review of
+> overall release readiness — token-scope claims, the manual-test checklist, and
+> the public-facing safety stance — before any public release/tagging.
