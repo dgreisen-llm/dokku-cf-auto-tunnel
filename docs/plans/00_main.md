@@ -654,7 +654,7 @@ safe on its own.
 
 ## Progress
 
-Last completed commit: `(pending docs commit)`
+Last completed commit: `be31976`
 
 - [x] chore: scaffold repo, go module, license, readme skeleton
 - [x] test: stand up Go test harness + mock Cloudflare client interface [tdd]
@@ -678,8 +678,8 @@ Last completed commit: `(pending docs commit)`
 - [x] feat: cf-auto-tunnel:reconcile subcommand (manual full-set reconcile) [tdd]
 - [x] feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) [tdd]
 - [x] **— CLAUDE REVIEW checkpoint (feature complete) —**
-- [ ] docs: README, manual integration-test checklist, plugin-list note
-- [ ] **— CLAUDE REVIEW checkpoint (release docs) —**
+- [x] docs: README, manual integration-test checklist, plugin-list note
+- [x] **— CLAUDE REVIEW checkpoint (release docs) —**
 - [ ] **— HUMAN REVIEW checkpoint (release readiness) —**
 
 ---
