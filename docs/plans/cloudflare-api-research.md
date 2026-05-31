@@ -1,6 +1,6 @@
-# Cloudflare API research — dokku-remote-access
+# Cloudflare API research — dokku-cf-auto-tunnel
 
-Supporting research for the `dokku-remote-access` reconciler. Every fact the
+Supporting research for the `dokku-cf-auto-tunnel` reconciler. Every fact the
 plan's design rests on, with sources. **Researched May 2026.** The Cloudflare API
 moves; treat this as a snapshot and re-verify the load-bearing items (flagged
 **⚠ re-verify**) against live docs at build time, before pinning test fixtures.
@@ -65,10 +65,11 @@ Confidence is marked per fact:
 
 - **[inferred]** Because tags need pre-registration and their **server-side
   list-filter** support is unconfirmed, the **safe, universal ownership marker is a
-  reserved `name` prefix** (e.g. `[drx] <hostname>`), filtered **client-side** after
-  listing all apps. Tags are an optional paid/Zero-Trust enhancement, not the
-  baseline. *(Confirm at build time whether the List Access apps endpoint can
-  filter by tag server-side; if it can, tags become a nicer option.)*
+  reserved `name` prefix** (`[cf-auto-tunnel] <hostname>`, the binary's stable
+  namespace), filtered **client-side** after listing all apps. Tags are an
+  optional paid/Zero-Trust enhancement, not the baseline. *(Confirm at build
+  time whether the List Access apps endpoint can filter by tag server-side; if
+  it can, tags become a nicer option.)*
 
 ---
 
@@ -132,12 +133,13 @@ Confidence is marked per fact:
   Source: [Create DNS record (comment field)](https://developers.cloudflare.com/api/go/resources/dns/subresources/records/methods/create/) ·
   [Record attributes — add/edit via API](https://developers.cloudflare.com/dns/manage-dns-records/reference/record-attributes)
 
-**Design consequence (recorded in the plan):** the ownership marker for DNS is a
-**comment prefix** (e.g. `managed-by:dokku-remote-access`), set at create and used
-to filter the actual-state query. Because the comment must be set atomically at
-creation and filtered server-side, **the DNS route is created via the DNS API,
-not via `cloudflared tunnel route dns`** (the CLI does not set a comment). This is
-why the token needs `DNS:Edit`.
+**Design consequence (recorded in the plan):** the ownership marker for DNS
+is the **comment prefix** `managed-by:cf-auto-tunnel` (the binary's stable
+namespace), set at create and used to filter the actual-state query. Because
+the comment must be set atomically at creation and filtered server-side,
+**the DNS route is created via the DNS API, not via `cloudflared tunnel
+route dns`** (the CLI does not set a comment). This is why the token needs
+`DNS:Edit`.
 
 ### Caveats
 

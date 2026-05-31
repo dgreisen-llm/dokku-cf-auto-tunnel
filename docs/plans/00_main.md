@@ -1,26 +1,88 @@
-# 00 — dokku-remote-access: foundation and core feature
+# 00 — dokku-cf-auto-tunnel: foundation and core feature
 
 A tool that controls which apps are exposed to the internet through a Cloudflare
 Tunnel, with optional Cloudflare Access gating, in three states — `none`,
-`private`, `public`. A **generic Go reconciler binary** does all the work; a
-**thin, platform-specific gatherer shim** (a Dokku plugin, initially) collects
-the desired state and hands it to the binary. Narrowly-scoped Cloudflare token,
-no Ruby, no Redis. Public on GitHub (MIT), mirrored to Forgejo.
+`private`, `public`. **One Go binary** (`cf-auto-tunnel`) with a clean internal
+split between a **marshal layer** (platform-specific config gathering — initially
+Dokku) and a **sync layer** (pure, platform-neutral Cloudflare reconciliation).
+A thin Dokku plugin directory of `exec` wrappers makes the binary discoverable
+to Dokku's hook system. Narrowly-scoped Cloudflare token. No Ruby, no Redis, no
+local cloudflared config file. Public on GitHub (MIT), mirrored to Forgejo.
 
-> **Design note — this plan supersedes an earlier imperative-Bash draft.** An
-> earlier version of this plan built the tool as a Bash Dokku plugin with
-> per-state imperative orchestrators (`expose_private`/`expose_public`/`teardown`)
-> and an undo-stack rollback. Two decisions changed the architecture wholesale:
-> (1) the tool is a **Go binary** (it is a Cloudflare API client with ordered,
-> transactional, security-relevant logic — the wrong job for Bash), driven by a
-> thin platform shim; and (2) the binary is a **full-desired-set reconciler**,
-> not a set of imperative per-app operations. Reconciliation dissolves several
+> **Design note — this plan has been revised three times.**
+>
+> **First revision** superseded an earlier imperative-Bash draft (Bash plugin
+> with per-state imperative orchestrators and undo-stack rollback). Two
+> decisions changed the architecture wholesale: (1) the tool is **Go** (a
+> Cloudflare API client with ordered, transactional, security-relevant logic —
+> the wrong job for Bash); and (2) it is a **full-desired-set reconciler**, not
+> a set of imperative per-app operations. Reconciliation dissolves several
 > problems the Bash draft had to solve by hand — state transitions, rollback,
 > mid-sequence partial state, and orphan cleanup all become consequences of
-> "make actual match desired, idempotently." The sections below are written for
-> the new architecture; where a concept carried over (the three states, the
-> Cloudflare API facts and ordering, policy resolution, distribution, the
-> testing *principles*, the review cadence), it is retained.
+> "make actual match desired, idempotently."
+>
+> **Second revision** (2026-05-30, in response to `docs/reviews/00_main.md`)
+> filled in load-bearing gaps the first left open: user-facing command surface
+> (`set`, `reconcile`), the full set of Dokku lifecycle triggers, per-app
+> multi-hostname support, `flock(2)`-based concurrency, edge-case tests
+> (pagination, inverse drift, fail-closed at the Access-create step), name
+> unification (binary `cf-auto-tunnel`, plugin & repo `dokku-cf-auto-tunnel`,
+> ownership prefix `[cf-auto-tunnel]`, DNS comment `managed-by:cf-auto-tunnel`),
+> and a `CLAUDE.md` rewrite to match the Go architecture.
+>
+> **Third revision** (this one) addresses two design issues that came up while
+> implementing the second revision's contracts:
+>
+> 1. **Drop the Bash shim; one Go binary instead.** The second revision still
+>    had a Bash gatherer shim invoking a separate Go reconciler binary over a
+>    serialized payload. Every non-trivial thing the shim had to do
+>    (multi-host expansion, validation, payload assembly) was harder in Bash
+>    than in Go, and the shim↔binary contract required choosing a
+>    serialization format (JSON-from-Bash needed `jq` and had policy-name
+>    escape problems; TSV had separator collisions; argv had quoting
+>    foot-guns). Collapsing to one Go binary with an internal **`marshal`
+>    package** (Dokku-side gather, platform-specific, behind a `Runner`
+>    interface for tests) and an internal **`sync` package** (Cloudflare-side
+>    reconcile, platform-neutral) eliminates the contract entirely — typed
+>    Go function calls replace serialization. The Dokku plugin directory
+>    still exists (Dokku discovers hooks by filesystem path), but its
+>    files are 2-line `exec` wrappers with no logic. Other platforms get
+>    their own `marshal/<platform>` package and stay in the same binary.
+> 2. **Drop the local cloudflared config file; manage tunnel ingress via
+>    the Cloudflare API instead.** The second revision had the binary owning
+>    `/etc/cloudflared/config.yml` wholesale, which required filesystem
+>    ownership, atomic-write logic, catch-all preservation, and the
+>    architecturally awkward exception that sync had to touch the
+>    filesystem. Cloudflare's **`PUT /accounts/{id}/cfd_tunnel/{id}/configurations`**
+>    endpoint replaces the entire ingress list in one call — a natural fit
+>    for the reconciler (we already compute the complete desired list). This
+>    eliminates the `IngressWriter` interface, the `INGRESS_CONFIG_PATH`
+>    config, the "sole writer" README warning, and the atomic-write tests.
+>    Cost: requires a **remotely-managed tunnel** (the default for tunnels
+>    created via the dashboard since ~2022; older locally-managed tunnels
+>    can be migrated) and adds **Cloudflare Tunnel:Edit** to the token
+>    scope. Locally-managed configs are flagged for deprecation in
+>    Cloudflare's own docs, so this is also future-proofing.
+>
+> Same revision also nails down **config sources**:
+> - **Plugin-global config** (token, account ID, tunnel ID, default policy
+>   UUID, lock path) — dual-source: either a `KEY=value` file at
+>   `/var/lib/dokku/data/cf-auto-tunnel/config` (Ansible-templatable,
+>   0600 root:root for secret hygiene) **or** Dokku's plugin-properties
+>   store at `/var/lib/dokku/config/cf-auto-tunnel/<key>` (via
+>   `dokku cf-auto-tunnel:config:set <key> <value>`). Set in both → error;
+>   required and neither → error; exactly one → use it. The error-on-both
+>   rule prevents silent precedence.
+> - **App-specific config** (`CF_AUTO_TUNNEL_STATE`, `CF_AUTO_TUNNEL_POLICY`,
+>   `CF_AUTO_TUNNEL_HOST`) — single source, always `dokku config:get <app>`.
+>   Writes use `dokku config:set --no-restart <app>` so state changes don't
+>   trigger an app rebuild.
+> - The per-app state key is renamed from `CF_AUTO_TUNNEL` to the more
+>   explicit **`CF_AUTO_TUNNEL_STATE`**.
+>
+> Where a concept carried over across revisions (the three states, the
+> Cloudflare API facts and ordering, policy resolution, distribution
+> properties, the testing *principles*, the review cadence), it is retained.
 
 ---
 
@@ -35,52 +97,91 @@ DockFlare — capable but heavyweight (Redis, multi-container, bundled email
 suite, very broad Cloudflare token). This tool fills the gap with a small,
 single-token reconciler.
 
-**In scope:** per-app exposure state (`none|private|public`); Cloudflare Tunnel
-ingress management; DNS route create/remove; Cloudflare Access application +
-reusable-policy attachment; **idempotent reconciliation of the complete desired
-set**, including removal of resources that should no longer exist.
+**In scope:** per-app exposure state (`none|private|public`); Cloudflare
+Tunnel ingress management (via the tunnel-configurations API, not a local
+config file); DNS route create/remove; Cloudflare Access application +
+reusable-policy attachment; **idempotent reconciliation of the complete
+desired set**, including removal of resources that should no longer exist.
 
 **Out of scope (this plan):** managing the *membership* of reusable Access
 policies (stable identity objects created once, by hand, in the Cloudflare
-dashboard — the tool only references them by ID); installing or running
-`cloudflared` (assumed present, set up by host provisioning); the
-email/Workers/R2 surface DockFlare bundles.
+dashboard — the tool only references them by ID); installing, running, or
+provisioning `cloudflared` (assumed present and connected to a
+**remotely-managed** tunnel); the email/Workers/R2 surface DockFlare
+bundles.
 
-### Architecture: gatherer shim + generic reconciler binary
+### Architecture: one binary, internal marshal↔sync split
 
-Two artifacts, one boundary:
+**One Go binary** — `cf-auto-tunnel` — does everything. Internally it splits
+cleanly into two layers, but they're Go packages in the same binary, not
+separate processes with a serialization contract:
 
-- **The gatherer shim** is platform-specific. As a Dokku plugin it is the file
-  `plugn` invokes; its sole job is to **gather the complete desired state** — for
-  every app, its exposure intent (`none|private|public`) and policy, plus the
-  hostname Dokku serves it at — and the credentials, and pass them to the binary
-  as a single structured payload (JSON on stdin). It contains **no exposure
-  decisions, no Cloudflare calls, no ordering logic** — only gathering,
-  resolving, and assembling inputs. A second platform (Dokploy, raw Compose)
-  would get its own shim producing the same payload; the binary never changes.
+- **`internal/marshal/`** — platform-specific config gathering. The Dokku
+  marshaller (`internal/marshal/dokku/`) walks every app, reads its
+  exposure state from `dokku config:get`, expands `CF_AUTO_TUNNEL_HOST` into
+  per-hostname entries, validates everything, and returns a
+  `payload.DesiredSet`. It also reads plugin-global config (token, account
+  ID, tunnel ID, default policy) from its dual-source rule (see *Plugin
+  config sources and resolution*). It calls `dokku` via a `Runner` interface
+  for testability — production wraps `os/exec`, tests inject a fake. **No
+  Cloudflare calls live here.** A future Dokploy or raw-Compose marshaller
+  would be a sibling package — `internal/marshal/dokploy/`,
+  `internal/marshal/compose/` — implementing the same return shape.
+- **`internal/sync/`** — platform-neutral Cloudflare reconciliation. Takes
+  a `payload.DesiredSet`, queries Cloudflare for the ownership-filtered
+  actual state, diffs, and converges. **Never touches the filesystem,
+  never reads env vars, never knows about Dokku or any other platform.**
+  Anything sync needs that isn't introspectable from the Cloudflare API is
+  passed in via the `DesiredSet`.
 
-- **The reconciler binary** is generic and platform-unaware. Its entire world is
-  the input payload (desired state) and the Cloudflare API (actual state). It
-  computes the diff and converges Cloudflare to match. It knows nothing about
-  Dokku.
+The contract between the two layers is **a typed Go struct** (`payload.Entry`
+and `payload.DesiredSet`) — no serialization, no `jq`, no escape rules, no
+shell-quoting concerns. Tests on each side operate on the struct directly;
+only an optional end-to-end smoke test exercises the two together.
 
-This split puts all platform coupling in the shim and all decision/transaction
-logic in the binary. The contract between them — the desired-state JSON schema —
-is the platform-agnostic interface and is itself test-fixturable.
+**The Dokku plugin directory** still exists because Dokku discovers
+commands and hook events by filesystem path — but every file in it is a
+**2-line shell `exec` wrapper** that calls the binary with the appropriate
+subcommand. There is **no logic in Bash anywhere in the project**:
+
+```bash
+#!/usr/bin/env bash
+exec /var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel \
+    internal-trigger post-create "$@"
+```
+
+If you find yourself adding logic to one of these files, the right move is
+to add a subcommand to the Go binary and call that instead.
+
+**Names and namespaces.**
+
+- **`cf-auto-tunnel`** is the binary's name and its **stable ownership
+  namespace** in Cloudflare: the Access-app `name` prefix is
+  `[cf-auto-tunnel]`, the DNS-record `comment` prefix is
+  `managed-by:cf-auto-tunnel`. These do not change if a second-platform
+  marshaller is added later — the binary remains the sole owner of
+  resources it created across all platforms.
+- **`dokku-cf-auto-tunnel`** is the repository name, the Dokku plugin
+  directory name, and the plugin-data path stem
+  (`/var/lib/dokku/data/cf-auto-tunnel/`,
+  `/var/lib/dokku/config/cf-auto-tunnel/`). One stem for both since the
+  plugin *is* the GitHub-published artifact.
 
 ### The reconciliation model (this is the core)
 
-The binary takes the **complete desired set** of hostnames-and-exposure on every
-run — not "expose this one app" but "here is everything that should exist." It
-then:
+The `sync` layer takes the **complete desired set** of
+hostnames-and-exposure on every run — not "expose this one app" but "here
+is everything that should exist." It then:
 
-1. **Reads actual state** live from Cloudflare — the Access apps, DNS routes, and
-   tunnel ingress entries **that this tool owns** (see *Ownership markers*).
+1. **Reads actual state** live from Cloudflare — the Access apps, DNS records,
+   and tunnel ingress rules **that this tool owns** (see *Ownership markers*).
 2. **Computes the diff** against desired: create what's desired-but-absent,
-   remove what's present-but-not-desired, fix what's drifted (e.g. a host that is
-   `public` but should be `private`).
-3. **Applies** the diff, per host in the correct order (see *Cloudflare API call
-   ordering*).
+   remove what's present-but-not-desired, fix what's drifted (e.g. a host
+   that is `public` but should be `private`).
+3. **Applies** the diff: per-host operations on Access apps and DNS records
+   in the correct order (see *Cloudflare API call ordering*), and **one
+   final `PUT` to the tunnel-configurations endpoint** that replaces the
+   entire ingress list with the converged set.
 
 Consequences that fall out of this model, each replacing something the imperative
 draft engineered by hand:
@@ -101,6 +202,41 @@ draft engineered by hand:
   changed; reconcile" — the binary removes the now-undesired Access app and
   leaves the route. No transition matrix, no normalize-through-none dance.
 
+### Reconcile invocation points
+
+The reconcile-and-self-heal claim is only true if something *runs* the
+binary when the desired set might have changed. The Dokku plugin wires
+four trigger paths plus two user-facing commands, **all** of which take
+the same in-process path: the binary's main loop calls
+`marshal.Gather(...)` to collect the complete desired set from every
+app, then `sync.Sync(...)` to reconcile. There is no per-event delta and
+no "do just this one thing" operation — everything is full
+reconciliation.
+
+The invocation points:
+
+- **`post-create`** — a new app appeared. Reconciles. For the default `none`
+  state this is a cheap no-op; if config raced in before the trigger fired,
+  the reconcile catches up.
+- **`post-domains-update`** — an app's `dokku domains` list changed. Reconciles
+  so the DNS record and Access app move to the new hostname (and any
+  vacated hostname's resources are pruned as present-but-not-desired).
+- **`post-delete`** — an app was deleted. Reconciles; because the deleted
+  app is no longer enumerated, *all* of its hostnames are absent from the
+  desired set and pruned. No special teardown path; no remembered state.
+- **after `cf-auto-tunnel:set` succeeds** — the user changed the exposure
+  state of an app. The `set` command runs the reconcile inline before
+  returning, so `set` actually exposes (or unexposes) the app rather than
+  just updating config.
+- **`cf-auto-tunnel:reconcile`** — a manual command for the operator; runs
+  the same full reconcile on demand. Useful after out-of-band Cloudflare
+  dashboard fiddling, or to bounce-converge after fixing a credential.
+
+Deliberately **not** wired: `post-deploy`. Deploys don't change desired
+state (no app config changes, no domain changes), so a post-deploy
+reconcile would be pure cost. If a deploy was preceded by a domain or
+config change, the corresponding trigger already fired.
+
 ### Ownership markers (safety-critical)
 
 The reconciler **deletes** present-but-not-desired resources, so it MUST
@@ -117,22 +253,34 @@ build time):
 - **DNS records — `comment` field.** Available on **all plans** (Free included;
   100-char limit on Free, 500 on paid), and the List API filters by comment
   server-side (`comment.startswith`, `comment.exact`, `comment.present`). The
-  marker is a comment prefix, e.g. `managed-by:dokku-remote-access`. The
-  actual-state query lists DNS records filtered by that prefix. **Consequence:**
-  the DNS route must be created via the **DNS API directly** (so the comment is
-  set atomically at creation), *not* via `cloudflared tunnel route dns` (the CLI
-  does not set a comment). This is a change from the earlier draft, which used the
-  CLI. Record tags exist too but are **paid-plan-only**, so `comment` is the
+  marker is the comment prefix `managed-by:cf-auto-tunnel` (the **binary's**
+  namespace, not specific to any one platform marshaller, so the same
+  prefix carries forward if a future `marshal/dokploy/` or
+  `marshal/compose/` package is added). The actual-state query lists DNS
+  records filtered by that prefix. **Consequence:** the DNS route must be
+  created via the **DNS API directly** (so the comment is set atomically at
+  creation), *not* via `cloudflared tunnel route dns` (the CLI does not set a
+  comment). This is a change from the earlier draft, which used the CLI.
+  Record tags exist too but are **paid-plan-only**, so `comment` is the
   plan-universal choice; tags are an optional paid enhancement.
-- **Access applications — `name` convention.** Every Access app has a `name`; a
-  reserved prefix (e.g. `[drx] <hostname>`) is the universal, all-plans marker,
-  filtered client-side after listing. Access apps also support `tags`, but tags
-  must be pre-registered as reusable components before assignment and are
-  oriented at App-Launcher filtering, so the name-convention is the safe baseline;
-  tags are an optional enhancement.
-- **Tunnel ingress entries** live in the tunnel config the tool owns wholesale;
-  ownership there is "is this hostname in my managed set," not a per-entry CF
-  marker.
+- **Access applications — `name` convention.** Every Access app has a `name`;
+  the reserved prefix `[cf-auto-tunnel] <hostname>` is the universal,
+  all-plans marker, filtered client-side after listing. Access apps also
+  support `tags`, but tags must be pre-registered as reusable components
+  before assignment and are oriented at App-Launcher filtering, so the
+  name-convention is the safe baseline; tags are an optional enhancement.
+- **Tunnel ingress rules** are managed via the Cloudflare
+  **tunnel-configurations API** (`PUT
+  /accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations`), not via
+  a local config file. The PUT **replaces the entire ingress list** in one
+  call — which is a natural fit because the reconciler already computes
+  the complete desired list each run. Ownership is implicit: the binary
+  owns the tunnel's ingress wholesale; everything in the tunnel
+  configuration belongs to it. (This implies one tunnel per binary
+  installation; sharing a tunnel with another tool that also writes
+  ingress would conflict and is not supported.) Hand-edits to the
+  ingress configuration via the dashboard or other tools are clobbered on
+  the next reconcile — by design, and the README must warn about it.
 
 ### The three states
 
@@ -148,22 +296,62 @@ build time):
 
 ### Cloudflare API call ordering (the fiddly part)
 
-Within a single host's reconciliation the ordering is safety-critical. Per
-Cloudflare's guidance, a private host's Access application **must exist before**
-its DNS route, or there is a window where the host is reachable ungated. So:
+Ordering is safety-critical. Per Cloudflare's guidance, a private host's
+**Access application must exist before** its host becomes routable via the
+tunnel, and its host must be **un-routable before** its Access application
+is deleted — otherwise there is a window where the host is reachable
+ungated. The tunnel-configurations API replaces the entire ingress list in
+one `PUT`, so the reconcile is organized into **three phases** around that
+single `PUT`:
 
-- **Converging a host to `private`:** ensure Access app (with policy) → ensure
-  ingress entry → ensure DNS route. (Gate before door.)
-- **Converging a host to `public`:** ensure ingress entry → ensure DNS route (no
-  Access app; remove one if present from a prior `private`).
-- **Removing a host (present-but-not-desired, or desired `none`):** remove DNS
-  route → remove ingress entry → delete Access app. (Door before gate.)
+**Phase 1 — pre-ingress (gates open, doors close).**
+For every host in the diff, *before* updating tunnel ingress:
+- **New `private` host** → ensure Access app (with policy attached).
+- **Host being removed (or transitioning to absent)** → ensure DNS record
+  is deleted.
+- **Host transitioning `public` → `private`** → ensure Access app created
+  (the gate goes up before the route exists in the ingress for the new
+  state).
 
-Each step is **"ensure"**, not "create" — idempotent and resumable: if a prior
-run created the Access app but died before the route, the next reconcile sees
-"app present, route absent" and completes it, never duplicating or erroring.
-Deny-by-default Access means the gate denies all until the policy admits the
-household, which is *why* gate-before-door is safe.
+**Phase 2 — single `PUT` of the tunnel-configurations endpoint.**
+The body is the complete desired ingress list — every hostname that
+should be routable after this reconcile, plus the mandatory catch-all
+`http_status:404` as the last entry. Each entry includes its
+`LocalService` target (`http://localhost:80` for Dokku-nginx). This is
+**one** API call regardless of how many hosts changed.
+
+**Phase 3 — post-ingress (doors open, gates close).**
+For every host in the diff, *after* the ingress PUT:
+- **New host** (private or public) → ensure DNS record exists (pointing
+  the hostname at the tunnel CNAME, with the
+  `managed-by:cf-auto-tunnel` comment set atomically).
+- **Host being removed** → delete its Access app (now that nothing points
+  at it).
+- **Host transitioning `private` → `public`** → delete the stale Access app.
+
+**Why this is safe.** Every invariant holds across phase boundaries:
+- New private host: Access app exists (phase 1) → ingress added (phase 2)
+  → DNS created (phase 3). At no point is the host internet-routable
+  without its gate.
+- Removed host: DNS gone (phase 1) → ingress removed (phase 2) → Access
+  app deleted (phase 3). Internet-traffic is shut off before the gate
+  goes away.
+- Public host added: phase 1 no-op → ingress added (phase 2) → DNS
+  created (phase 3). No gate needed.
+- A reconcile that aborts mid-phase leaves things in a safe intermediate
+  state: phase 1 partial → some Access apps created (harmless,
+  deny-by-default) and some DNS records deleted (host not yet routable
+  for new entries); phase 2 partial → can't be partial, the PUT is
+  atomic on Cloudflare's side; phase 3 partial → some new DNS missing
+  (host not yet reachable) and some old Access apps lingering (harmless).
+
+Within each phase the per-host operations are independent and can run
+concurrently *in principle*; v1 runs them sequentially for simpler
+reporting. Each operation is **"ensure"**, not "create" — idempotent and
+resumable: if a prior run created the Access app but died before the
+PUT, the next reconcile sees "app present, ingress missing host" and
+completes it. Deny-by-default Access means the gate denies all until
+the policy admits, which is *why* gate-before-door is safe.
 
 All Cloudflare calls pin an explicit API version, to survive API changes.
 
@@ -187,14 +375,27 @@ but not the route leaves the host **unreachable** (route absent) — fail-closed
 never an open window. The fail-closed property is the safety guarantee;
 best-effort-and-report is the liveness behavior.
 
-### Concurrency: PID-file lock (required)
+### Concurrency: advisory lock via `flock(2)` (required)
 
-Two reconciles running at once could race on the same Cloudflare resources and
-the tunnel ingress file. The binary therefore takes a **PID-file lock** at
-startup (a lockfile containing the running PID); a second invocation that finds a
-live lock exits immediately with a clear "already running" message rather than
-proceeding. Stale locks (PID no longer alive) are detected and reclaimed. This
-serializes reconciles globally — required, not optional.
+Two reconciles running at once could race on the same Cloudflare
+resources — most importantly, the tunnel-configurations `PUT` (where one
+race can clobber the other's ingress list, briefly producing an
+inconsistent routable set). The binary therefore takes a **kernel
+advisory lock** on a lockfile at startup using `flock(2)` (via Go's
+`golang.org/x/sys/unix.Flock` or a small CGO-free wrapper); the running PID
+is written **into** the lockfile for `ps`/`lsof`-style diagnostics only —
+the locking itself is the kernel's job, the PID is just a breadcrumb. A
+second invocation that finds the lock held exits immediately with a clear
+"already running (pid N)" message rather than proceeding. Because `flock` is
+released by the kernel when the process dies (or its fd closes), there is
+**no stale-lock-reclaim path to engineer** — a crashed prior run leaves no
+lingering lock to clean up. This serializes reconciles globally — required,
+not optional.
+
+(`flock(2)` was chosen over a PID-file with `O_CREAT|O_EXCL` because the
+contended-acquire case is race-free at the syscall level, and crash recovery
+needs no logic at all. The PID-file alternative would require a
+verify-then-unlink-then-re-create dance with its own race window.)
 
 ### Verified Cloudflare API facts (researched May 2026 — re-verify at build time)
 
@@ -203,9 +404,14 @@ docs and pin fixtures to current shapes before implementing.
 
 - **Base/version.** REST API v4: `https://api.cloudflare.com/client/v4`. Bearer
   auth throughout.
-- **Account-scoped vs zone-scoped.** Access apps and reusable policies:
-  `/accounts/{account_id}/access/...`. DNS records: `/zones/{zone_id}/dns_records`.
-  Credentials need **both** Account ID and Zone ID.
+- **Account-scoped vs zone-scoped.** Access apps, reusable policies, and
+  tunnel configurations: `/accounts/{account_id}/...`. DNS records:
+  `/zones/{zone_id}/dns_records`. The binary needs **Account ID** (or
+  introspects it from the token via `GET /accounts` when the marshaller
+  doesn't supply it; errors if the token has access to >1 account) and a
+  **Zone ID per hostname** (or introspects per-hostname by matching the
+  host's suffix against the zones the token can list — different
+  hostnames may live on different zones).
 - **Access Application create:** `POST /accounts/{account_id}/access/apps`,
   `type: "self_hosted"`.
 - **`destinations`, not `self_hosted_domains`.** `self_hosted_domains` is
@@ -222,7 +428,11 @@ docs and pin fixtures to current shapes before implementing.
 - **List policies** (name→UUID): `GET /accounts/{account_id}/access/policies`,
   returns `id` + `name`. Fixtures contain only those two fields.
 - **List Access apps** (actual-state query): returns apps with `name` and
-  `destinations`; filter client-side by the `[drx]` name prefix to get owned apps.
+  `destinations`; filter client-side by the `[cf-auto-tunnel]` name prefix to
+  get owned apps. **Both List endpoints (DNS and Access apps) paginate** —
+  the client must iterate pages until exhausted; a one-page-only client
+  silently truncates the owned set and the next reconcile would re-create or
+  mis-delete resources beyond page 1.
 - **DNS create with comment** (actual-state query + ownership):
   `POST /zones/{zone_id}/dns_records` accepts a `comment`; `GET .../dns_records`
   filters by `comment.startswith`. This is why DNS routes go through the API, not
@@ -232,83 +442,201 @@ docs and pin fixtures to current shapes before implementing.
   that host loudly and never overwrites** the foreign record — surfaced in the
   per-host report.
 - **Deny-by-default.** Access apps deny until an Allow policy matches.
+- **Tunnel configuration via API** (new in this revision):
+  `PUT /accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations` replaces
+  the entire ingress list. Body shape:
+  `{ "config": { "ingress": [ {hostname, service}, ..., {service:
+  "http_status:404"} ] } }`. The mandatory catch-all is the final entry.
+  The corresponding `GET .../configurations` returns the current
+  configuration — useful for the actual-state read of "what's in the
+  tunnel today." Requires the tunnel to be **remotely-managed**
+  (default for tunnels created via the dashboard since ~2022; locally-
+  managed tunnels can be migrated). Locally-managed configurations are
+  flagged for deprecation in Cloudflare's docs; this path is also
+  future-proofing.
+- **Token scopes (final).** `Access: Apps and Policies — Edit`, `DNS —
+  Edit`, `Zone — Read`, **`Cloudflare Tunnel — Edit`** (new in this
+  revision, required for the tunnel-configurations API). Nothing else.
 
 ### Policy resolution
 
-The shim/commands accept a friendly policy **name** (`--policy friends-and-family`);
-resolution to UUID is via `GET /accounts/{account_id}/access/policies` (returns
-`id` + `name`). Names are **not guaranteed unique** — resolve **fails loudly** on
-more than one match, never silently picks the first. The default policy is stored
-as a **UUID** in the env file (resolved once at setup) to avoid a list call on the
-common path; friendly-name overrides resolve on demand. If the stored UUID was
-deleted in Cloudflare, the Access-app create referencing it fails and the binary
-surfaces that clearly rather than creating an ungated app.
+The `:set` command and per-app `CF_AUTO_TUNNEL_POLICY` config accept a
+friendly policy **name** (or a UUID, used as-is); resolution to UUID is
+via `GET /accounts/{account_id}/access/policies` (returns `id` +
+`name`). Names are **not guaranteed unique** — resolution **fails
+loudly** on more than one match, never silently picks the first. The
+default policy is stored as a **UUID** in plugin config (resolved once
+at setup) to avoid a list call on the common path; friendly-name
+overrides on a per-app `CF_AUTO_TUNNEL_POLICY` resolve on demand. If
+the stored default UUID was deleted in Cloudflare, the Access-app
+create referencing it fails and sync surfaces that clearly rather than
+creating an ungated app.
 
-### State source (no persisted tool state)
+### App config (per-app, single-source)
 
-Desired state is **gathered fresh each run** by the shim from the platform's own
-state — on Dokku, each app's `REMOTE_ACCESS` config value (+ policy) and its
-`dokku domains` hostname. The binary persists **nothing**; actual state is
-Cloudflare. `report` is the shim reading platform config. This is what makes the
-binary stateless and the reconcile self-healing.
+Per-app exposure state lives in standard Dokku app config and is read by
+the Dokku marshaller via `dokku config:get <app>`. Three keys, **always
+read from `dokku config` only** — there is no file-source alternative for
+per-app values:
 
-### Credentials
+- **`CF_AUTO_TUNNEL_STATE`** — `none|private|public` (default `none` if
+  unset). Renamed from the second revision's `CF_AUTO_TUNNEL` for clarity.
+- **`CF_AUTO_TUNNEL_POLICY`** — optional policy *name* or UUID; unset
+  means "use the default policy from plugin config"; required (after
+  default fallback) when state is `private`; rejected by the marshaller
+  if set while state is `public`.
+- **`CF_AUTO_TUNNEL_HOST`** — optional, **comma-separated list of
+  hostnames** to expose. Unset means "the first entry of `dokku
+  domains:report <app> --domains-app`," which is the conventional
+  default-host on Dokku. When set, every listed hostname becomes its own
+  `payload.Entry` (sharing the app's state and policy) — so a single
+  app can expose multiple subdomains, each as its own Access app + DNS
+  record + tunnel ingress entry.
 
-A root-owned env file holds: **tunnel ID**, **Account ID**, **Zone ID**,
-**default policy UUID**, and a **narrowly-scoped Cloudflare API token** —
-`Access: Apps and Policies:Edit`, `DNS:Edit`, `Zone:Read`, and nothing else.
-(DNS routes now go through the API, so `DNS:Edit` is required; the `cloudflared`
-CLI is no longer the DNS path.) The narrow scope is a deliberate, advertised
-differentiator. Credentials never appear in logs or error output.
+Writes to these keys (via `cf-auto-tunnel:set`) use **`dokku config:set
+--no-restart <app> KEY=VALUE`** so toggling exposure state does not
+trigger an app rebuild.
+
+The marshaller's output is a flat list of `payload.Entry` values
+(`{Hostname, State, Policy, ZoneID, LocalService, Note}`); multi-host
+apps simply expand into multiple entries at gather time, and the `sync`
+layer never sees the concept of "an app." The binary persists
+**nothing**; actual state is Cloudflare. `cf-auto-tunnel:report` is the
+marshaller reading platform config for one app (or all apps); no
+Cloudflare calls.
+
+### Plugin config (global, dual-source)
+
+Plugin-global config — credentials, tunnel ID, defaults, lock path —
+lives in one of **two** sources, **never both** (set in both → error;
+required and neither set → error; exactly one set → use it; the
+error-on-both rule prevents silent precedence):
+
+- **Source A: a `KEY=value` config file** at
+  `/var/lib/dokku/data/cf-auto-tunnel/config`, root-owned, mode 0600.
+  Designed for Ansible/Chef-templated installs and for keeping secrets
+  out of any process environment.
+- **Source B: Dokku's plugin-properties store**, set via `dokku
+  cf-auto-tunnel:config:set <key> <value>` (which writes a small file
+  per key under `/var/lib/dokku/config/cf-auto-tunnel/<key>`). Keyed
+  under the plugin's namespace, not leaked into running apps'
+  environments. The plugin's own `:config` subcommand is the
+  interactive UX surface.
+
+Keys:
+
+- `TUNNEL_ID` — the pre-provisioned Cloudflare Tunnel UUID. Required.
+- `ACCOUNT_ID` — Cloudflare account. Optional; if unset, sync
+  introspects via `GET /accounts` (errors if the token can see >1).
+- `DEFAULT_POLICY_UUID` — the reusable Access policy attached when an
+  app sets `private` without overriding `CF_AUTO_TUNNEL_POLICY`. Stored
+  as a UUID (resolved once at setup) to avoid a list call on the common
+  path. Required if **any** app is `private` without a per-app policy.
+- `API_TOKEN` — a **narrowly-scoped** Cloudflare API token:
+  `Access: Apps and Policies:Edit`, `DNS:Edit`, `Zone:Read`,
+  `Cloudflare Tunnel:Edit`, and **nothing else**. The narrow scope is a
+  deliberate, advertised differentiator. Required.
+- `LOCK_PATH` — path to the `flock(2)` lockfile. Optional; defaults to
+  `/var/run/cf-auto-tunnel.lock`.
+
+The file source check is permissions-aware: the binary **refuses to
+start if the config file is world-readable** (or group-readable by an
+unexpected group). Cheap to check, severe failure mode if leaked.
+Credentials never appear in logs, error messages, panics, or the
+per-host report — verified per-path on every output emitter.
 
 ### Distribution
 
-GitHub canonical (issues, PRs, stars, discovery). Forgejo holds a **pull-mirror**.
+GitHub canonical (issues, PRs, stars, discovery) at
+`github.com/<org>/dokku-cf-auto-tunnel`. Forgejo holds a **pull-mirror**.
 CI runs in **both**: GitHub Actions (external PRs get CI without the private
-runner) and Forgejo Actions on the self-hosted runner. MIT license. The Go binary
-**cross-compiles** (`GOOS`/`GOARCH`) to arm64 (Pi/`ouroboros`) and amd64; releases
-ship both. Name `dokku-remote-access` for the Dokku shim + plugin; the binary
-itself is platform-neutral and could be reused by other shims later.
+runner) and Forgejo Actions on the self-hosted runner. MIT license.
+
+**Two names, two roles:**
+
+- **`dokku-cf-auto-tunnel`** — the **repository** and the **Dokku plugin
+  directory** (same name). On GitHub it's
+  `github.com/<org>/dokku-cf-auto-tunnel`; on a Dokku host the plugin
+  directory installs to
+  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/` (containing
+  `plugin.toml`, the `commands` file, `subcommands/*` and `triggers/*`
+  exec wrappers, and the binary in `bin/`). The user-facing command
+  surface is `dokku cf-auto-tunnel:set <app> private`, etc.
+- **`cf-auto-tunnel`** — the **binary** name. One binary, with internal
+  `marshal/<platform>` packages for platform-specific gathering and a
+  platform-neutral `sync` package for Cloudflare reconciliation. Its
+  name doubles as the ownership namespace in Cloudflare
+  (`[cf-auto-tunnel]` Access-app prefix; `managed-by:cf-auto-tunnel` DNS
+  comment) — so adding a future `marshal/dokploy/` or `marshal/compose/`
+  package reuses the same prefix without conflict and the binary
+  remains the sole owner of resources it created.
+
+The Go binary **cross-compiles** (`GOOS`/`GOARCH`) to arm64 (Pi/`ouroboros`)
+and amd64; releases ship both via GitHub Releases. The Dokku plugin
+installer pulls the right architecture's binary into
+`/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel`.
 
 ### Concrete testing requirements (derived from testing-principles.md)
 
-The Go architecture *simplifies* testing versus the Bash draft — no
-bats/bats-mock/fixtures apparatus for the core; Go-native tests feed the binary a
-desired-state payload + a mocked Cloudflare client and assert the diff, the
-ordering, and the calls.
+Everything that's testable is in Go. There is **no Bash logic anywhere**;
+the plugin hook files are 2-line `exec` wrappers, not a test surface
+beyond a single `shellcheck`-clean smoke check.
 
-- **Unit runner:** Go's `testing`, table-driven. Tests live beside the code
-  (`*_test.go`).
-- **Cloudflare client is an interface** with a mock implementation in tests
-  (record calls + their order; return canned responses/errors). The
-  Access-app-before-DNS-route ordering is an explicit assertion that fails if
-  reversed. No live API in unit tests.
-- **Reconcile-diff tests:** given desired + mocked-actual, assert the computed
-  create/remove/fix set and that the delete-set contains **only owned**
-  resources (the safety property gets direct tests:
-  `reconcile where an unowned dns record matches a desired host expects a loud per-host failure and no overwrite`;
-  `reconcile where an unowned access app shares a name-ish value expects it untouched`).
-- **Idempotency tests:** `reconcile where actual already matches desired expects
-  no api write calls`; `reconcile run twice expects the second run to be a no-op`.
-- **Best-effort tests:** `reconcile where host 2 of 3 fails expects hosts 1 and 3
-  still converged and a non-zero exit naming host 2`.
-- **PID-lock tests:** `run where a live lock exists expects immediate exit with
-  already-running`; `run where a stale lock exists expects the lock reclaimed and
-  the run proceeds`.
-- **JSON contract:** the desired-state payload is decoded from fixtures
-  containing only the fields the binary reads (minimal-fixture principle).
+- **Unit runner:** Go's `testing`, table-driven. Tests live beside the
+  code as `*_test.go`. Mocks via small interfaces (no third-party
+  mocking library).
+- **`marshal` tests** use a `Runner` interface to stand in for `os/exec`
+  — production wraps `os/exec.Command`; tests inject a fake that returns
+  canned stdout / exit codes for given `dokku` argv. Assertions are on
+  the constructed `payload.DesiredSet` struct. No real `dokku` ever
+  runs in unit tests.
+- **`sync` tests** use a Cloudflare-client interface — production
+  implementation in `internal/cloudflare/`, tests inject a mock that
+  records call sequence and returns canned responses/errors. Pure logic
+  layer: no live API, no filesystem, no env reads.
+- **Ordering tests** are explicit assertions on mock call order: the
+  three-phase reconcile (Phase 1 pre-PUT → Phase 2 single PUT → Phase 3
+  post-PUT) is verified with tests that fail if any operation appears
+  in the wrong phase or before its required predecessor. E.g.,
+  `Test_sync_where_a_new_private_host_is_added_expect_access_app_create_before_ingress_PUT_before_dns_record_create`.
+- **Ownership-scoping tests** (the safety property): `sync where an
+  unowned DNS record matches a desired host expects loud per-host
+  failure and no overwrite`; `sync where an unowned access app name is
+  prefix-like-but-not-equal expects it left untouched`; `sync where
+  owned resources span multiple list-API pages expects all retrieved`.
+- **Idempotency tests:** `sync where actual already matches desired
+  expects no API writes`; `sync run twice expects the second is a no-op`.
+- **Best-effort tests:** `sync where host 2 of 3 fails phase 1 expects
+  it omitted from the phase 2 PUT, hosts 1 and 3 converged, and a
+  non-zero overall outcome naming host 2`.
+- **Lock tests:** `lock where no lock exists expects acquired and pid
+  written`; `lock where lock is held expects busy exit naming holding
+  pid`; `lock where two acquires race expects exactly one succeeds`.
+- **Marshal contract tests** assert that `payload.Entry` round-trips
+  through the validator and that invalid combinations (private without
+  a resolved policy; public with a policy; non-DNS hostname; duplicate
+  hostname across apps) error at gather time, not at sync time. No JSON
+  serialization in the contract — the boundary is in-process Go values.
 - **Test naming:** `Test_<unit>_where_<conditions>_expect_<result>` (Go
-  identifier form of the convention; story ordering — base, then edge, then
-  error). One logical assertion per test.
-- **Setup discipline:** table-driven cases keep setup visible in the test; no
-  hidden global fixtures beyond trivial harness scaffolding.
-- **The shim** (thin, Bash on Dokku) gets a small separate test surface — does it
-  gather and assemble the payload correctly — kept thin enough to verify with a
-  handful of bats tests, or by inspection. The shim contains no decision logic to
-  test.
-- **Static analysis (merge gate):** `gofmt` (formatting), `go vet`, and
-  `golangci-lint` must pass to merge — the type-check/lint gate. `shellcheck`
-  still gates the thin shim script.
+  identifier form; story ordering — base, then edge, then error). One
+  logical assertion per test.
+- **Setup discipline:** table-driven cases keep setup visible in the
+  test row; no hidden global fixtures beyond trivial harness
+  scaffolding (loading interfaces, building default `payload.DesiredSet`
+  fixtures).
+- **Plugin hook wrappers** are 2-line shell `exec` files; the test
+  surface is a single `shellcheck`-clean check plus a smoke test that
+  invokes each wrapper and asserts it `exec`s the binary with the
+  expected subcommand argv. No `bats-mock`, no `bats-assert`, no
+  scaffolding — the wrappers are too thin to merit it.
+- **Coverage:** `go test -coverprofile=cover.out ./...` reported in CI;
+  `go tool cover -func=cover.out` printed to the run log. No hard
+  threshold (reviewers judge), but uncovered `internal/` lines must be
+  visible.
+- **Static analysis (merge gate):** `gofmt -l .` (fails on any
+  unformatted output), `go vet ./...`, and `golangci-lint run` must
+  pass to merge. `shellcheck` runs against the plugin hook wrappers
+  (which should be trivial enough to pass cleanly without disables).
 
 ### Integration testing — feasibility
 
@@ -329,23 +657,25 @@ Last completed commit: `<none yet>`
 
 - [ ] chore: scaffold repo, go module, license, readme skeleton
 - [ ] test: stand up Go test harness + mock Cloudflare client interface [tdd]
-- [ ] ci: add gofmt + go vet + golangci-lint gate (and shellcheck for the shim)
+- [ ] ci: add gofmt + go vet + golangci-lint + shellcheck gate
 - [ ] ci: add GitHub + Forgejo test workflows (with cross-compile build)
 - [ ] chore: add pre-commit hook running go test + linters
 - [ ] **— CLAUDE REVIEW checkpoint (infrastructure) —**
-- [ ] feat: desired-state payload schema + decode [tdd]
-- [ ] feat: credential + env-file loading [tdd]
-- [ ] feat: PID-file lock (acquire / stale-reclaim / busy-exit) [tdd]
-- [ ] feat: Cloudflare API client + mock (Access apps, policies, DNS) [tdd]
+- [ ] feat: payload types + validation (Entry, DesiredSet, State enum) [tdd]
+- [ ] feat: plugin config loader (dual-source: file + dokku properties store) [tdd]
+- [ ] feat: flock(2) advisory lock (acquire / busy-exit / crash-clean) [tdd]
+- [ ] feat: Cloudflare API client + mock (Access apps, policies, DNS, tunnel configurations) [tdd]
 - [ ] feat: resolve policy name to UUID [tdd]
+- [ ] feat: resolve zone-id from hostname suffix [tdd]
 - [ ] feat: ownership-scoped actual-state query (owned resources only) [tdd]
-- [ ] feat: tunnel ingress read/write (owned set, catch-all preserved) [tdd]
 - [ ] **— CLAUDE REVIEW checkpoint (primitives) —**
-- [ ] feat: per-host converge (ordered ensure: private / public / removed) [tdd]
-- [ ] feat: reconcile loop (diff desired vs actual, best-effort, report) [tdd]
-- [ ] feat: Dokku gatherer shim (gather desired set + creds, emit payload) [tdd]
-- [ ] feat: report command (read platform state) [tdd]
-- [ ] feat: post-delete integration (deleted app drops from desired set) [tdd]
+- [ ] feat: sync three-phase reconcile (diff, phases, best-effort, report) [tdd]
+- [ ] feat: Dokku marshaller (gather DesiredSet from dokku config) [tdd]
+- [ ] feat: cf-auto-tunnel:set subcommand (validate, --no-restart config write, reconcile) [tdd]
+- [ ] feat: cf-auto-tunnel:report subcommand (read platform state) [tdd]
+- [ ] feat: cf-auto-tunnel:config subcommand (manage plugin-global config via properties store) [tdd]
+- [ ] feat: cf-auto-tunnel:reconcile subcommand (manual full-set reconcile) [tdd]
+- [ ] feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) [tdd]
 - [ ] **— CLAUDE REVIEW checkpoint (feature complete) —**
 - [ ] docs: README, manual integration-test checklist, plugin-list note
 - [ ] **— CLAUDE REVIEW checkpoint (release docs) —**
@@ -357,12 +687,35 @@ Last completed commit: `<none yet>`
 
 ### chore: scaffold repo, go module, license, readme skeleton
 
-Initialise the repo: `go.mod`, MIT `LICENSE`, `README.md` skeleton (name,
-one-line purpose, the narrow-token promise as a placeholder), `.gitignore`, the
-directory layout (`cmd/` for the binary entrypoint, `internal/` for the reconciler
-/ cloudflare-client / lock packages, `plugin/` for the Dokku shim + `plugin.toml`),
-and a `.gitattributes` enforcing `* text eol=lf` (so the shim script never gets
-CRLF and breaks on Linux). *Untestable chore.*
+Initialise the repo:
+
+- `go.mod` (module path `github.com/<org>/dokku-cf-auto-tunnel`).
+- MIT `LICENSE`.
+- `README.md` skeleton (name, one-line purpose, the narrow-token promise as
+  a placeholder, the three-names note from *Distribution*).
+- `.gitignore` (Go binaries, coverage profiles, editor cruft).
+- Directory layout:
+  - `cmd/cf-auto-tunnel/` — the binary entrypoint (`main.go`, thin).
+  - `internal/payload/` — the marshal↔sync types (`Entry`, `DesiredSet`,
+    `State`, validation).
+  - `internal/marshal/dokku/` — the Dokku-specific config-gatherer
+    (`Runner` interface, `Gather()` function).
+  - `internal/sync/` — the platform-neutral Cloudflare reconciler
+    (three-phase `Sync()` function, `Report` type).
+  - `internal/cloudflare/` — the Cloudflare API client (interface plus
+    real implementation; mock lives in `*_test.go`).
+  - `internal/pluginconfig/` — the dual-source plugin-global config
+    loader (file + Dokku properties store).
+  - `internal/lock/` — the `flock(2)` advisory lock wrapper.
+  - `plugin/dokku-cf-auto-tunnel/` — the Dokku plugin's installable
+    directory (will hold `plugin.toml`, `commands`, `subcommands/`,
+    `triggers/`, and `bin/cf-auto-tunnel` at install time). Hook
+    files are 2-line `exec` wrappers, no logic.
+- `.gitattributes` enforcing `* text eol=lf` (so the plugin hook scripts
+  never get CRLF and break on Linux).
+
+`CLAUDE.md` already matches the Go architecture (rewritten as part of
+this plan revision) — no edit needed in this commit. *Untestable chore.*
 
 1. `review` the *Architecture* and *Distribution* narrative sections.
 2. `implement the change` — files and directory skeleton.
@@ -388,10 +741,13 @@ before feature work.
    programmed errors) and confirm each is tested.
 5. `commit and then` proceed.
 
-### ci: add gofmt + go vet + golangci-lint gate (and shellcheck for the shim)
+### ci: add gofmt + go vet + golangci-lint + shellcheck gate
 
-Add a lint script and config running `gofmt -l` (fail on unformatted), `go vet`,
-and `golangci-lint`, plus `shellcheck` on the shim script. *Untestable chore.*
+Add a lint script (`bin/lint`) and config running `gofmt -l .` (fail on
+unformatted), `go vet ./...`, and `golangci-lint run`, plus `shellcheck` on
+the plugin hook wrappers (`plugin/dokku-cf-auto-tunnel/commands`,
+`subcommands/*`, `triggers/*`). The wrappers should be trivial enough to
+pass `shellcheck` cleanly without disables. *Untestable chore.*
 
 1. `review` the *Concrete testing requirements* (static-analysis) narrative.
 2. `implement the change` — configs + script; ensure current code passes.
@@ -425,7 +781,7 @@ gate. *Untestable chore.*
 > needs no arguments. It runs until a review is checked in. WAIT for that review
 > at `/docs/reviews/{MM}_{commit_hash}.md` before proceeding.
 
-### feat: desired-state payload schema + decode `[tdd]`
+### feat: payload types + validation (Entry, DesiredSet, State enum) `[tdd]`
 
 *(First task after a review checkpoint — begin with the review-handling
 instructions below.)*
@@ -437,17 +793,29 @@ instructions below.)*
 > everything you agree with, resolve it and commit with a conventional-commit
 > message before starting this task.
 
-Define and decode the desired-state payload (the shim→binary contract): a set of
-`{hostname, state (none|private|public), policy (optional)}` entries. Decode from
-stdin JSON; validate states; reject malformed input clearly.
+Define the in-process Go types that travel from the marshal layer to the
+sync layer: `payload.Entry`, `payload.DesiredSet`, `payload.State` enum
+(`Private | Public` — `None` is filtered out at marshal time, never
+reaches sync). Add a `Validate()` method on `DesiredSet` that enforces
+the invariants (DNS-shaped hostname; State in enum; Private ⇒ Policy
+non-empty; Public ⇒ Policy empty; no duplicate hostnames across the set).
+**No JSON, no serialization** — this is an in-process contract.
 
 1. `write failing tests`:
-   - `Test_decode_where_payload_is_well_formed_expect_all_entries`
-   - `Test_decode_where_state_is_invalid_expect_a_named_error`
-   - `Test_decode_where_a_hostname_is_missing_expect_rejection`
-   - `Test_decode_where_policy_omitted_on_private_expect_default_policy_marker`
-   - `Test_decode_where_policy_given_on_public_expect_rejection`
-   - `Test_decode_where_input_is_empty_expect_an_empty_desired_set_not_an_error`
+   - `Test_Entry_Validate_where_well_formed_private_expect_ok`
+   - `Test_Entry_Validate_where_well_formed_public_expect_ok`
+   - `Test_Entry_Validate_where_state_is_unknown_expect_named_error`
+   - `Test_Entry_Validate_where_hostname_is_empty_expect_named_error`
+   - `Test_Entry_Validate_where_hostname_is_not_dns_shaped_expect_named_error`
+   - `Test_Entry_Validate_where_state_private_and_policy_empty_expect_named_error`
+     *(marshal is supposed to fill in the default; reaching sync with
+     this invariant broken is a marshal bug)*
+   - `Test_Entry_Validate_where_state_public_and_policy_set_expect_named_error`
+   - `Test_Entry_Validate_where_local_service_is_empty_expect_named_error`
+   - `Test_DesiredSet_Validate_where_two_entries_share_a_hostname_expect_named_error_listing_both_sources`
+     *(safety property: duplicate hosts mask intent; reject at the boundary)*
+   - `Test_DesiredSet_Validate_where_empty_expect_ok`
+   - `Test_State_String_where_each_value_expect_lowercase_word`
 2. `review` the *Architecture* and *The three states* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
@@ -455,69 +823,125 @@ stdin JSON; validate states; reject malformed input clearly.
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: credential + env-file loading `[tdd]`
+### feat: plugin config loader (dual-source: file + dokku properties store) `[tdd]`
 
-Load the root-owned env file (tunnel ID, Account ID, Zone ID, default policy
-UUID, scoped token); fail clearly if missing/unreadable; never echo the token.
+Load plugin-global config from the **dual-source** rule defined in
+*Plugin config (global, dual-source)*: each key may come from either the
+`KEY=value` file at `/var/lib/dokku/data/cf-auto-tunnel/config` (mode
+0600, root-owned) **or** the Dokku properties store (one small file per
+key under `/var/lib/dokku/config/cf-auto-tunnel/<key>`). Set in both →
+error naming the key and both sources. Required and neither set → error.
+Exactly one set → use it. The token is never echoed.
+
+The Dokku properties side has both a read path (consumed here) and a
+write path (consumed by the `cf-auto-tunnel:config` subcommand task);
+the write path is built in that task, this task only reads.
 
 1. `write failing tests`:
-   - `Test_load_creds_where_file_complete_expect_all_values`
-   - `Test_load_creds_where_file_missing_expect_clear_error`
-   - `Test_load_creds_where_file_unreadable_expect_clear_error`
-   - `Test_load_creds_where_token_set_expect_token_absent_from_any_output`
-   - `Test_load_creds_where_account_id_missing_expect_named_error`
-   - `Test_load_creds_where_zone_id_missing_expect_named_error`
-   - `Test_load_creds_where_a_required_key_missing_expect_named_error`
-2. `review` the *Credentials* narrative section.
+   - `Test_load_plugin_config_where_all_in_file_expect_all_values`
+   - `Test_load_plugin_config_where_all_in_dokku_store_expect_all_values`
+   - `Test_load_plugin_config_where_mix_of_sources_per_key_expect_all_values`
+     *(per-key dual-source rule applies independently; mixing is fine)*
+   - `Test_load_plugin_config_where_a_key_set_in_both_sources_expect_named_error_listing_both`
+     *(the error-on-both rule — the central safety property)*
+   - `Test_load_plugin_config_where_required_key_in_neither_source_expect_named_error`
+   - `Test_load_plugin_config_where_optional_key_in_neither_expect_default_or_empty`
+   - `Test_load_plugin_config_where_token_set_expect_token_absent_from_any_output`
+   - `Test_load_plugin_config_where_file_is_world_readable_expect_refusal_with_clear_error`
+     *(security: file holds the token; world-readable is refuse-to-start)*
+   - `Test_load_plugin_config_where_file_is_missing_but_store_has_everything_expect_ok`
+     *(file-absent is fine if the store covers everything; only error if both missing required key)*
+   - `Test_load_plugin_config_where_lock_path_unset_expect_default_var_run_cf_auto_tunnel_lock`
+   - `Test_load_plugin_config_where_file_is_malformed_expect_clear_parse_error`
+2. `review` the *Plugin config (global, dual-source)* narrative section.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: PID-file lock (acquire / stale-reclaim / busy-exit) `[tdd]`
+### feat: flock(2) advisory lock (acquire / busy-exit / crash-clean) `[tdd]`
 
-Acquire a PID-file lock at startup; a live lock → exit immediately with
-"already running"; a stale lock (PID dead) → reclaim and proceed; release on exit.
-Serializes all reconciles.
+Acquire a kernel advisory lock on the lockfile via `flock(2)` at startup
+(non-blocking — `LOCK_EX | LOCK_NB`); write the running PID into the file
+for diagnostics; release implicitly when the process exits or the file
+descriptor closes. A second invocation that finds the lock held → exit
+immediately with `"already running (pid N)"`. No stale-lock-reclaim path:
+the kernel releases on process death. Serializes all reconciles globally.
 
 1. `write failing tests`:
-   - `Test_lock_where_no_lock_exists_expect_acquired`
-   - `Test_lock_where_a_live_lock_exists_expect_busy_exit_without_proceeding`
-   - `Test_lock_where_a_stale_lock_exists_expect_reclaimed_and_acquired`
+   - `Test_lock_where_no_lock_exists_expect_acquired_and_pid_written`
+   - `Test_lock_where_lock_is_held_by_a_live_process_expect_busy_exit_naming_the_holding_pid`
    - `Test_lock_where_held_then_released_expect_a_later_acquire_succeeds`
-2. `review` the *Concurrency: PID-file lock* narrative section.
+   - `Test_lock_where_two_acquires_race_expect_exactly_one_succeeds_and_the_other_reports_busy`
+     *(the contended-acquire case — spawn two goroutines / subprocesses,
+     assert exactly one gets through; this is the case `flock` exists to
+     handle race-free)*
+   - `Test_lock_where_lockfile_directory_is_missing_expect_clear_error`
+   - `Test_lock_where_lockfile_is_unwritable_expect_clear_error`
+2. `review` the *Concurrency: advisory lock via `flock(2)`* narrative section.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: Cloudflare API client + mock (Access apps, policies, DNS) `[tdd]`
+### feat: Cloudflare API client + mock (Access apps, policies, DNS, tunnel configurations) `[tdd]`
 
-Implement the real client behind the interface: create/delete Access app
-(`destinations` array, reusable policy by UUID), list Access apps, create DNS
-record (with ownership `comment`) / delete / list-filtered-by-comment, list
-policies. Pin the API version; surface API errors; keep the token out of output.
+Implement the real client behind the interface for **every** Cloudflare
+API surface sync uses: create/delete Access app (`destinations` array,
+reusable policy by UUID), list Access apps (with pagination); list
+reusable policies; create DNS record (with ownership `comment`) / delete
+/ list-filtered-by-`comment.startswith` (with pagination); **GET and PUT
+tunnel configurations** (the new, replaces-the-whole-ingress endpoint);
+list accounts; list zones. Pin the API version; surface API errors
+(including `success:false` envelopes and HTTP 429 rate-limits); keep the
+token out of every output path.
 
-> **Build-time re-verification (per *Verified Cloudflare API facts*):** before
-> writing fixtures, re-confirm against current docs: the `destinations` shape,
-> the reusable-policy reference shape on the app, the account-scoped endpoints,
-> and the DNS `comment` create+filter behavior. Pin fixtures to today's API.
+> **Build-time re-verification (per *Verified Cloudflare API facts*):**
+> before writing fixtures, re-confirm against current docs: the
+> `destinations` shape, the reusable-policy reference shape on the app,
+> the account-scoped endpoints, the DNS `comment` create+filter behavior,
+> and the `cfd_tunnel/{id}/configurations` GET/PUT body shape (especially
+> the `config.ingress` array). Pin fixtures to today's API.
 
 1. `write failing tests`:
    - `Test_create_access_app_where_success_expect_new_app_id`
    - `Test_create_access_app_where_called_expect_destinations_public_hostname`
    - `Test_create_access_app_where_policy_given_expect_attached_by_uuid`
-   - `Test_create_access_app_where_name_set_expect_drx_ownership_prefix`
+   - `Test_create_access_app_where_name_set_expect_cf_auto_tunnel_ownership_prefix`
    - `Test_create_access_app_where_api_errors_expect_clear_surfaced_error`
+   - `Test_delete_access_app_where_id_known_expect_success_and_correct_endpoint`
+   - `Test_delete_access_app_where_api_errors_expect_clear_surfaced_error`
+   - `Test_list_access_apps_where_called_expect_iterated_through_all_pages`
+     *(pagination — two-page fixture proves the loop)*
    - `Test_create_dns_record_where_called_expect_ownership_comment_set`
-   - `Test_list_dns_where_called_expect_filtered_by_ownership_comment`
-   - `Test_api_where_any_call_runs_expect_account_scoped_v4_path`
+   - `Test_list_dns_where_called_expect_filtered_by_comment_startswith`
+   - `Test_list_dns_where_results_span_pages_expect_all_pages_returned`
+   - `Test_delete_dns_record_where_id_known_expect_success_and_correct_endpoint`
+   - `Test_list_policies_where_called_expect_id_and_name_pairs_returned`
+   - `Test_get_tunnel_configuration_where_called_expect_current_ingress_returned`
+     *(the read side of the new endpoint — sync needs this to compute
+     drift in the ingress list)*
+   - `Test_put_tunnel_configuration_where_called_expect_full_ingress_list_sent`
+     *(PUT replaces the entire list; verify body shape)*
+   - `Test_put_tunnel_configuration_where_called_expect_catchall_404_is_the_last_entry`
+     *(non-negotiable; cloudflared rejects configs without it)*
+   - `Test_put_tunnel_configuration_where_ingress_is_empty_expect_only_the_catchall_in_body`
+     *(boundary case: no exposed hosts; still needs the catch-all)*
+   - `Test_list_accounts_where_called_expect_account_ids_returned`
+     *(used for AccountID introspection when the marshaller doesn't supply one)*
+   - `Test_list_zones_where_called_expect_zone_names_and_ids_returned`
+     *(used for ZoneID-from-hostname resolution)*
+   - `Test_api_where_response_envelope_success_is_false_expect_errors_surfaced_not_swallowed`
+     *(the `success:false / errors:[…]` envelope is the failure shape best-effort-and-report depends on; suite must verify it bubbles up)*
+   - `Test_api_where_http_status_is_429_expect_clear_rate_limit_error_surfaced`
+   - `Test_api_where_any_call_runs_expect_account_or_zone_scoped_v4_path`
    - `Test_api_where_any_call_runs_expect_pinned_api_version`
    - `Test_api_where_a_call_runs_expect_token_absent_from_stdout_and_stderr`
+   - `Test_api_where_a_call_panics_or_errors_expect_token_absent_from_the_error_text`
 2. `review` the *Verified Cloudflare API facts*, *Ownership markers*, and
-   *Credentials* narrative sections.
+   *Plugin config (global, dual-source)* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
@@ -542,40 +966,67 @@ ambiguity; pass UUIDs through untouched; surface a deleted-default clearly.
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: ownership-scoped actual-state query (owned resources only) `[tdd]`
+### feat: resolve zone-id from hostname suffix `[tdd]`
 
-Build the "actual state" view by querying Cloudflare for **only owned** resources:
-DNS records filtered by ownership comment, Access apps filtered by `[drx]` name
-prefix. This is the input to the diff and the guard on the delete-set.
+When an `Entry` arrives with `ZoneID == ""`, sync must figure out which
+zone the hostname belongs to so DNS calls go to the right place. List
+the zones the token can see (cached for the run), and for each
+unresolved Entry pick the zone whose name is the **longest matching
+suffix** of the hostname. Per-Entry resolution (not global) because
+different hosts may live on different zones — `app.example.com` and
+`api.example.org` can coexist in one DesiredSet.
 
 1. `write failing tests`:
-   - `Test_actual_where_owned_and_unowned_dns_exist_expect_only_owned_returned`
-   - `Test_actual_where_owned_and_unowned_access_apps_exist_expect_only_owned_returned`
-   - `Test_actual_where_nothing_owned_expect_empty_actual_set`
-   - `Test_actual_where_api_list_fails_expect_clear_error`
-2. `review` the *Ownership markers* and *The reconciliation model* narrative
-   sections.
+   - `Test_resolve_zone_where_exact_zone_match_expect_its_id`
+   - `Test_resolve_zone_where_subdomain_of_zone_expect_zone_id`
+     *(e.g. `foo.example.com` resolves to the `example.com` zone)*
+   - `Test_resolve_zone_where_multiple_zones_match_expect_longest_suffix_chosen`
+     *(if the token sees both `example.com` and `staging.example.com`,
+     `foo.staging.example.com` resolves to the more-specific one)*
+   - `Test_resolve_zone_where_no_zone_matches_hostname_expect_clear_per_host_error`
+     *(safety: fail this host, don't pick wrong zone)*
+   - `Test_resolve_zone_where_entry_already_has_zone_id_expect_passed_through_unchanged`
+   - `Test_resolve_zone_where_zones_list_fails_expect_clear_framework_error`
+     *(this is a framework-level failure; whole reconcile bails)*
+   - `Test_resolve_zone_where_called_twice_in_one_run_expect_zones_list_cached`
+2. `review` the *Verified Cloudflare API facts* narrative section.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: tunnel ingress read/write (owned set, catch-all preserved) `[tdd]`
+### feat: ownership-scoped actual-state query (owned resources only) `[tdd]`
 
-Read and write the tunnel ingress file: add/remove a host entry pointing at
-Dokku's nginx with the hostname; always preserve the mandatory catch-all `404` as
-the last entry; idempotent. (The PID lock already serializes invocations, so the
-earlier `flock` concern is subsumed — note it, don't double-lock.)
+Build the "actual state" view by querying Cloudflare for **only owned**
+resources, across three axes: DNS records filtered server-side by
+`comment.startswith=managed-by:cf-auto-tunnel`; Access apps filtered
+client-side by `[cf-auto-tunnel]` name prefix; **the tunnel's current
+ingress configuration** via `GET /accounts/{id}/cfd_tunnel/{id}/configurations`
+(the whole tunnel is owned, so no filtering — every ingress entry there
+is ours). This is the input to the diff and the guard on the delete-set
+— the single most important safety property.
 
 1. `write failing tests`:
-   - `Test_ingress_add_where_host_absent_expect_entry_pointing_at_nginx`
-   - `Test_ingress_add_where_host_present_expect_no_duplicate`
-   - `Test_ingress_add_where_entries_exist_expect_catchall_404_remains_last`
-   - `Test_ingress_remove_where_host_present_expect_only_that_entry_removed`
-   - `Test_ingress_remove_where_host_absent_expect_file_unchanged`
-   - `Test_ingress_remove_where_last_app_host_expect_catchall_404_still_present`
-2. `review` the *Architecture*, *Ownership markers*, and *Concurrency* narrative
+   - `Test_actual_where_owned_and_unowned_dns_exist_expect_only_owned_returned`
+   - `Test_actual_where_owned_and_unowned_access_apps_exist_expect_only_owned_returned`
+   - `Test_actual_where_nothing_owned_expect_empty_actual_set`
+   - `Test_actual_where_tunnel_configuration_is_empty_expect_no_ingress_in_actual`
+   - `Test_actual_where_tunnel_configuration_has_hosts_expect_all_returned_in_actual_ingress`
+   - `Test_actual_where_api_list_fails_expect_clear_error`
+   - `Test_actual_where_owned_dns_records_span_multiple_pages_expect_all_returned`
+     *(pagination correctness — the most critical edge case; a one-page-only
+     client would silently truncate the delete-set guard and corrupt
+     reconcile)*
+   - `Test_actual_where_owned_access_apps_span_multiple_pages_expect_all_returned`
+   - `Test_actual_where_an_access_app_name_starts_with_a_lookalike_prefix_expect_it_treated_as_unowned`
+     *(`[cf-auto-tunnel-foo]` and `[cf-auto-tunnel ]` must not match
+     `[cf-auto-tunnel]`; this is a defense against prefix-confusion bugs)*
+   - `Test_actual_where_a_dns_comment_startswith_filter_returns_unexpected_extras_expect_client_double_checks_prefix`
+     *(server-side filter is the fast path; client-side belt-and-braces
+     check on the returned comments guards against Cloudflare changing
+     filter semantics)*
+2. `review` the *Ownership markers* and *The reconciliation model* narrative
    sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
@@ -583,15 +1034,20 @@ earlier `flock` concern is subsumed — note it, don't double-lock.)
    possible edge cases`.
 5. `commit and then STOP for review`.
 
-> **— CLAUDE REVIEW checkpoint (primitives) —**
-> All building blocks (payload, creds, lock, API client, policy resolution,
-> ownership-scoped actual state, ingress I/O) are done but not yet composed into
-> the reconcile loop. Review the primitives — especially the ownership-scoping
-> safety property — before composing. Run `claude -p "/cr"` (it self-discovers
-> commit and review index; no arguments needed), then WAIT for
-> `/docs/reviews/{MM}_{commit_hash}.md`.
+*(The "tunnel ingress read/write" task from the previous revision is
+gone — ingress management is now an API call (`PUT
+cfd_tunnel/{id}/configurations`) covered by the Cloudflare API client
+task above. No local file to read or write.)*
 
-### feat: per-host converge (ordered ensure: private / public / removed) `[tdd]`
+> **— CLAUDE REVIEW checkpoint (primitives) —**
+> All building blocks (payload, plugin config, lock, API client, policy
+> resolution, zone resolution, ownership-scoped actual state) are done
+> but not yet composed into marshal/sync. Review the primitives —
+> especially the ownership-scoping safety property — before composing.
+> Run `claude -p "/cr"` (it self-discovers commit and review index; no
+> arguments needed), then WAIT for `/docs/reviews/{MM}_{commit_hash}.md`.
+
+### feat: sync three-phase reconcile (diff, phases, best-effort, report) `[tdd]`
 
 *(First task after a review checkpoint — handle the review first.)*
 
@@ -600,116 +1056,293 @@ earlier `flock` concern is subsumed — note it, don't double-lock.)
 > `/docs/reviews/{MM}_{commit_hash}_response.md`; agreements → resolve and commit
 > before starting this task.
 
-Converge a **single** host to its desired state with idempotent "ensure" steps in
-the safety-critical order: private = ensure Access app → ingress → DNS; public =
-ensure ingress → DNS (and remove any stale Access app); removed = remove DNS →
-ingress → Access app. The ordering is the whole point — tests must fail if
-reversed. Foreign (unowned) DNS on a desired hostname → fail this host loudly,
-never overwrite.
+Implement `sync.Sync(ctx, desired, cf)` — the whole reconciliation. Read
+owned actual state from Cloudflare (using the actual-state query
+primitive); compute the diff; execute the **three-phase plan** from
+*Cloudflare API call ordering*:
+
+- **Phase 1 (pre-PUT, gates up and doors close):** for every host
+  needing one, create the Access app; for every host being removed,
+  delete the DNS record. Best-effort: collect per-host failures, don't
+  abort the run.
+- **Phase 2 (single PUT):** build the desired ingress list — every host
+  that should be routable *as of after this reconcile* (i.e., new hosts
+  whose phase-1 prerequisite succeeded; existing hosts that should
+  remain; **not** removed hosts; **not** new hosts whose phase 1
+  failed). Append the catch-all. PUT once.
+- **Phase 3 (post-PUT, doors open and gates close):** for every new
+  host (whose phase 1 succeeded *and* phase 2 included it), create the
+  DNS record; for every removed host (whose phase 2 excluded it),
+  delete the Access app; for every drift `private → public`, delete
+  the now-stale Access app; for every drift `public → private` whose
+  phase 1 created the gate, the gate already exists, nothing to do
+  in phase 3.
+
+The delete-set is computed **only** over owned resources — the central
+safety property. Foreign (unowned) DNS on a desired hostname → fail
+that host loudly, never overwrite. Build a `Report` with per-host
+`HostOutcome`s. Exit non-zero if any host failed.
 
 1. `write failing tests`:
-   - `Test_converge_private_where_nothing_exists_expect_access_app_ensured_before_dns_route`
-     *(ordering assertion via mock call order)*
-   - `Test_converge_private_where_app_exists_but_route_absent_expect_route_completed_no_duplicate_app`
-     *(idempotent resume)*
-   - `Test_converge_private_where_no_policy_override_expect_default_policy_attached`
-   - `Test_converge_public_where_a_stale_access_app_exists_expect_it_removed`
-   - `Test_converge_public_where_nothing_exists_expect_ingress_then_dns_no_access_app`
-   - `Test_converge_removed_where_host_was_private_expect_dns_then_ingress_then_access_app_in_reverse`
-   - `Test_converge_where_actual_already_matches_desired_expect_no_write_calls`
-     *(per-host idempotency)*
-   - `Test_converge_where_an_unowned_dns_record_exists_for_the_host_expect_loud_failure_and_no_overwrite`
-   - `Test_converge_private_where_dns_step_fails_expect_host_left_unreachable_not_open`
-     *(fail-closed)*
+   - **Per-phase ordering and inclusion:**
+     - `Test_sync_where_a_new_private_host_is_added_expect_access_app_create_in_phase1_ingress_PUT_in_phase2_dns_create_in_phase3`
+       *(the canonical happy path; ordering assertion via mock call sequence)*
+     - `Test_sync_where_a_new_public_host_is_added_expect_no_phase1_access_create_ingress_in_phase2_dns_create_in_phase3`
+     - `Test_sync_where_a_host_is_removed_expect_dns_delete_in_phase1_ingress_excludes_in_phase2_access_app_delete_in_phase3`
+     - `Test_sync_where_host_drifts_public_to_private_expect_access_app_created_phase1_ingress_unchanged_phase2_no_phase3_for_this_host`
+       *(the inverse-drift case; gate goes up, route already exists)*
+     - `Test_sync_where_host_drifts_private_to_public_expect_no_phase1_for_this_host_ingress_unchanged_phase2_access_app_deleted_phase3`
+   - **Phase 2 PUT body composition:**
+     - `Test_sync_where_phase1_succeeds_for_all_new_hosts_expect_phase2_PUT_includes_all_new_and_existing_kept_hosts_with_catchall_last`
+     - `Test_sync_where_phase1_fails_for_one_new_private_host_expect_phase2_PUT_omits_that_host_so_no_ungated_route_window`
+       *(the central fail-closed property: phase 1 failure means the host
+       does not become routable in phase 2; corollary: orphan Access apps
+       from successful-phase-1-but-failed-phase-2-overall are harmless,
+       deny-by-default)*
+     - `Test_sync_where_no_hosts_are_desired_and_owned_resources_exist_expect_phase2_PUT_contains_only_catchall_and_phase3_deletes_all_access_apps`
+   - **Best-effort + report:**
+     - `Test_sync_where_host_2_of_3_fails_phase1_expect_hosts_1_and_3_converged_and_report_names_host_2`
+     - `Test_sync_where_host_2_of_3_fails_phase3_expect_hosts_1_and_3_converged_phase2_PUT_already_done_and_report_names_host_2`
+     - `Test_sync_where_phase2_PUT_fails_expect_framework_level_error_and_no_phase3_attempted`
+       *(phase 2 failure aborts the run — it's the load-bearing atomicity
+       boundary, can't safely continue)*
+   - **Safety / ownership:**
+     - `Test_sync_where_an_unowned_dns_record_exists_for_a_desired_host_expect_per_host_failure_and_no_overwrite`
+     - `Test_sync_where_an_unowned_access_app_with_a_lookalike_name_exists_expect_it_left_untouched_and_a_new_owned_one_created`
+     - `Test_sync_where_the_referenced_policy_uuid_was_deleted_in_cloudflare_expect_clear_per_host_failure_and_no_access_app_created`
+   - **Idempotency / no-op:**
+     - `Test_sync_where_actual_already_matches_desired_expect_no_API_writes_at_all`
+       *(includes: no phase 2 PUT if the ingress list is identical)*
+     - `Test_sync_run_twice_expect_second_run_is_a_noop`
+   - **Resume / partial state:**
+     - `Test_sync_where_previous_run_left_orphan_access_apps_for_desired_hosts_expect_phase1_skips_create_phase3_uses_existing`
+       *(the idempotent-resume case)*
+     - `Test_sync_where_previous_run_left_orphan_dns_records_for_desired_hosts_expect_no_duplicate_create_in_phase3`
 2. `review` the *Cloudflare API call ordering*, *The reconciliation model*,
-   *Ownership markers*, and *The three states* narrative sections.
+   *Failure handling*, *Ownership markers*, and *The three states*
+   narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: reconcile loop (diff desired vs actual, best-effort, report) `[tdd]`
+### feat: Dokku marshaller (gather DesiredSet from dokku config) `[tdd]`
 
-Compose the whole run: take lock → load creds → decode desired → query owned
-actual → diff → converge each host (create/fix desired-but-absent or drifted;
-remove present-but-not-desired) **best-effort** (continue past a per-host failure)
-→ emit a per-host report → exit non-zero if any host failed → release lock. The
-delete-set is computed **only** over owned resources.
+Implement `marshal/dokku.Gather(ctx, runner) (payload.DesiredSet, error)` —
+the Dokku-specific config gatherer, in Go. Walks every app via
+`dokku apps:list`; for each app reads `CF_AUTO_TUNNEL_STATE`,
+`CF_AUTO_TUNNEL_POLICY`, and `CF_AUTO_TUNNEL_HOST` via
+`dokku config:get`; resolves hostnames (default = first entry of
+`dokku domains:report <app> --domains-app`; override = the
+comma-separated `CF_AUTO_TUNNEL_HOST` list); expands multi-host apps
+into one `payload.Entry` per hostname; substitutes the default policy
+from plugin config when a private app has no override; fills `Note`
+with `"from app <name>"` for diagnostic output; validates each Entry
+and the DesiredSet as a whole. Filters out apps with `none` state (or
+missing state config). **No Cloudflare calls.**
+
+External calls go through the `Runner` interface — production wraps
+`os/exec`; tests inject a fake that returns canned stdout for known
+`dokku` argv.
 
 1. `write failing tests`:
-   - `Test_reconcile_where_desired_has_a_new_host_expect_it_created`
-   - `Test_reconcile_where_an_owned_host_is_no_longer_desired_expect_it_removed`
-   - `Test_reconcile_where_an_unowned_resource_is_not_desired_expect_it_left_untouched`
-     *(the safety property: never delete what we don't own)*
-   - `Test_reconcile_where_a_host_drifted_public_to_private_expect_access_app_added`
-   - `Test_reconcile_where_actual_already_matches_desired_expect_no_write_calls`
-   - `Test_reconcile_run_twice_expect_the_second_run_is_a_noop`
-     *(idempotency)*
-   - `Test_reconcile_where_host_2_of_3_fails_expect_hosts_1_and_3_converged_and_nonzero_exit_naming_host_2`
-     *(best-effort-and-report)*
-   - `Test_reconcile_where_lock_is_held_expect_immediate_busy_exit`
-2. `review` the *The reconciliation model*, *Failure handling*, *Concurrency*,
-   and *Ownership markers* narrative sections.
+   - `Test_Gather_where_three_apps_have_states_expect_all_three_in_the_DesiredSet`
+   - `Test_Gather_where_an_app_has_no_state_config_expect_it_filtered_out_as_none`
+   - `Test_Gather_where_an_app_is_private_expect_its_hostname_and_policy_in_the_entry`
+   - `Test_Gather_where_an_app_is_private_with_no_policy_override_expect_default_policy_substituted`
+   - `Test_Gather_where_an_app_is_private_with_no_policy_and_no_default_expect_named_error`
+   - `Test_Gather_where_an_app_is_public_with_a_policy_set_expect_named_error`
+   - `Test_Gather_where_dokku_domains_is_empty_and_no_host_override_expect_named_gather_error`
+   - `Test_Gather_where_an_app_has_multiple_dokku_domains_and_no_host_override_expect_only_the_first_domain_emitted`
+     *(the documented default rule)*
+   - `Test_Gather_where_an_app_sets_host_override_to_a_single_hostname_expect_that_hostname_only`
+   - `Test_Gather_where_an_app_sets_host_override_to_comma_separated_list_expect_one_entry_per_host_sharing_state_and_policy`
+     *(the multi-host expansion — and the test should assert that all
+     resulting entries carry the same Policy and `Note`)*
+   - `Test_Gather_where_host_override_has_surrounding_whitespace_expect_hostnames_trimmed`
+   - `Test_Gather_where_two_apps_claim_the_same_hostname_expect_named_error_listing_both_sources`
+     *(per `Validate()` on `DesiredSet`)*
+   - `Test_Gather_where_no_apps_exist_expect_empty_DesiredSet`
+   - `Test_Gather_where_state_has_an_invalid_value_expect_named_error_naming_the_offending_app`
+   - `Test_Gather_where_dokku_apps_list_fails_expect_framework_error`
+   - `Test_Gather_where_LocalService_is_set_to_dokku_nginx_default_expect_http_localhost_80_on_each_entry`
+2. `review` the *Architecture*, *App config (per-app, single-source)*,
+   and *The three states* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
    possible edge cases`.
 5. `commit and then` proceed.
 
-### feat: Dokku gatherer shim (gather desired set + creds, emit payload) `[tdd]`
+### feat: cf-auto-tunnel:report subcommand (read platform state) `[tdd]`
 
-The thin Dokku-side shim: enumerate apps, read each app's `REMOTE_ACCESS` config
-(+ policy) and its `dokku domains` hostname, assemble the **complete** desired-set
-payload, and invoke the binary with it on stdin. **No exposure decisions, no
-Cloudflare calls** — gather and hand off only. (Small bats surface for the shim;
-the binary is Go-tested.)
-
-1. `write failing tests` (bats, stubbing `dokku`):
-   - `shim where three apps have states expects all three in the payload`
-   - `shim where an app has no remote-access config expects it emitted as none`
-   - `shim where an app is private expects its hostname and policy in the payload`
-   - `shim where dokku domains is empty for an app expects a clear gather error`
-   - `shim where invoked expects the binary called with the payload on stdin`
-2. `review` the *Architecture* and *State source* narrative sections.
-3. `implement the feature`. **As you implement, the moment you think of an
-   untested case, add the test before continuing.**
-4. `confirm all tests pass and that the test suite _completely_ covers all
-   possible edge cases`.
-5. `commit and then` proceed.
-
-### feat: report command (read platform state) `[tdd]`
-
-`dokku remote-access:report <app>`: print the app's current desired state and,
-when exposed, its hostname/policy — a pure read of platform config (the shim's
-gather for one app). No Cloudflare calls.
-
-1. `write failing tests` (bats):
-   - `report where app is none expects none reported`
-   - `report where app is private expects private and the attached policy reported`
-   - `report where app is public expects public reported`
-   - `report where app does not exist expects a clear error`
-2. `review` the *State source* narrative section.
-3. `implement the feature`. **As you implement, the moment you think of an
-   untested case, add the test before continuing.**
-4. `confirm all tests pass and that the test suite _completely_ covers all
-   possible edge cases`.
-5. `commit and then` proceed.
-
-### feat: post-delete integration (deleted app drops from desired set) `[tdd]`
-
-Wire the Dokku `post-delete` trigger to run a reconcile. Because the deleted app
-is no longer enumerated, it is **absent from the desired set**, so the reconcile
-removes its Cloudflare resources as present-but-not-desired — no special teardown
-path, no remembered state. (This is the payoff of the reconciliation model: delete
-is just "gather no longer includes it → reconcile removes it.")
+`dokku cf-auto-tunnel:report <app>` — print one app's exposure state and,
+when exposed, its hostname(s) and policy. `dokku cf-auto-tunnel:report`
+(no app) — list every app's state in a compact table. A pure read of
+platform config via the Dokku marshaller. **No Cloudflare calls, no
+lock acquisition.**
 
 1. `write failing tests`:
-   - `post_delete where a previously-private app is gone expects a reconcile that removes its resources`
-   - `post_delete where the deleted app was never exposed expects a no-op reconcile`
-   - `post_delete where the reconcile fails for that host expects the failure surfaced not swallowed`
-2. `review` the *The reconciliation model* and *Failure handling* narrative
-   sections.
+   - `Test_report_where_app_is_none_expect_none_reported`
+   - `Test_report_where_app_is_private_expect_private_and_attached_policy_reported`
+   - `Test_report_where_app_is_public_expect_public_reported`
+   - `Test_report_where_app_has_multiple_hosts_expect_all_hosts_listed`
+   - `Test_report_where_app_does_not_exist_expect_clear_error`
+   - `Test_report_where_no_app_argument_expect_table_listing_every_app`
+   - `Test_report_where_no_apps_exist_expect_friendly_empty_message`
+   - `Test_report_where_format_json_flag_set_expect_machine_readable_output`
+2. `review` the *App config (per-app, single-source)* narrative section.
+3. `implement the feature`. **As you implement, the moment you think of an
+   untested case, add the test before continuing.**
+4. `confirm all tests pass and that the test suite _completely_ covers all
+   possible edge cases`.
+5. `commit and then` proceed.
+
+### feat: cf-auto-tunnel:set subcommand (validate, --no-restart config write, reconcile) `[tdd]`
+
+The user-facing command surface for changing exposure state:
+`dokku cf-auto-tunnel:set <app> none|private|public [--policy <name>]`.
+Validates the arguments; writes `CF_AUTO_TUNNEL_STATE` (and optionally
+`CF_AUTO_TUNNEL_POLICY`) into the app's Dokku config using
+**`dokku config:set --no-restart <app> KEY=VALUE`** (so toggling
+exposure does not trigger an app rebuild); then **runs the reconcile
+inline** (gathering across all apps, taking the `flock(2)` lock,
+calling `sync.Sync`) so the exposure change actually takes effect
+before `set` returns. Exits non-zero if the reconcile fails, with the
+per-host outcome surfaced.
+
+1. `write failing tests`:
+   - `Test_set_where_state_is_none_expect_config_set_to_none_with_no_restart_and_reconcile_invoked`
+   - `Test_set_where_state_is_private_with_no_policy_flag_expect_config_set_no_policy_override_and_reconcile_invoked`
+   - `Test_set_where_state_is_private_with_policy_flag_expect_policy_stored_in_CF_AUTO_TUNNEL_POLICY`
+   - `Test_set_where_state_is_public_with_no_policy_flag_expect_CF_AUTO_TUNNEL_POLICY_unset_in_config`
+   - `Test_set_where_state_is_public_with_a_policy_flag_expect_rejection_before_any_config_write`
+     *(fail-fast at the CLI; do not silently accept and let the
+     payload validator catch it later)*
+   - `Test_set_where_state_is_an_unknown_value_expect_rejection_before_any_config_write`
+   - `Test_set_where_app_does_not_exist_expect_clear_error_and_no_config_write`
+   - `Test_set_where_config_writes_use_no_restart_flag_expect_no_app_rebuild_triggered`
+     *(assertion on the constructed `dokku config:set` argv)*
+   - `Test_set_where_called_expect_reconcile_runs_before_the_command_returns`
+   - `Test_set_where_the_reconcile_fails_expect_command_exits_nonzero_and_failure_is_surfaced`
+   - `Test_set_where_the_reconcile_succeeds_expect_command_exits_zero_with_brief_success_message`
+2. `review` the *The three states*, *App config (per-app, single-source)*,
+   and *Reconcile invocation points* narrative sections.
+3. `implement the feature`. **As you implement, the moment you think of an
+   untested case, add the test before continuing.**
+4. `confirm all tests pass and that the test suite _completely_ covers all
+   possible edge cases`.
+5. `commit and then` proceed.
+
+### feat: cf-auto-tunnel:config subcommand (manage plugin-global config) `[tdd]`
+
+The user-facing surface for plugin-global config:
+- `dokku cf-auto-tunnel:config:set <key> <value>` — writes a key to the
+  Dokku plugin-properties store at
+  `/var/lib/dokku/config/cf-auto-tunnel/<key>` (one file per key,
+  0600 root:root). Errors if the same key is already set in the
+  config-file source (the dual-source error-on-both rule, surfaced at
+  write time too, not just at read time).
+- `dokku cf-auto-tunnel:config:get <key>` — reads with the dual-source
+  rule and prints the resolved value (or "not set").
+- `dokku cf-auto-tunnel:config:unset <key>` — removes from the
+  properties store (no-op if absent there; does not touch the
+  config-file source).
+- `dokku cf-auto-tunnel:config` — list every known plugin-global key,
+  its source (`file` or `store`), and value (redacting the token).
+
+This is the **write side** of the dual-source plugin-config loader
+built in the *plugin config loader* primitive task; that task built
+the read side.
+
+1. `write failing tests`:
+   - `Test_config_set_where_key_is_unset_in_both_sources_expect_value_written_to_store`
+   - `Test_config_set_where_key_already_in_file_source_expect_rejection_naming_the_conflicting_source`
+     *(the error-on-both rule applies on write too)*
+   - `Test_config_set_where_key_already_in_store_expect_overwrite_with_clear_confirmation`
+   - `Test_config_set_where_key_is_unknown_expect_named_error_listing_known_keys`
+     *(strict allow-list — typos are caught immediately)*
+   - `Test_config_set_where_value_is_empty_expect_rejection`
+   - `Test_config_get_where_set_in_store_expect_value_printed`
+   - `Test_config_get_where_set_in_file_expect_value_printed_with_source_indication`
+   - `Test_config_get_where_token_key_expect_value_redacted_in_output`
+   - `Test_config_get_where_unset_expect_friendly_not_set_message`
+   - `Test_config_unset_where_set_in_store_expect_removed`
+   - `Test_config_unset_where_set_in_file_only_expect_friendly_message_naming_file_source`
+     *(unset on the store side doesn't touch the file — that would be
+     surprising; tell the user where the value actually lives)*
+   - `Test_config_list_where_called_expect_every_key_listed_with_source_and_redacted_token`
+   - `Test_config_list_where_world_readable_file_expect_loud_warning_and_refusal`
+     *(the same permissions check that the loader does — fail loudly)*
+2. `review` the *Plugin config (global, dual-source)* narrative section.
+3. `implement the feature`. **As you implement, the moment you think of an
+   untested case, add the test before continuing.**
+4. `confirm all tests pass and that the test suite _completely_ covers all
+   possible edge cases`.
+5. `commit and then` proceed.
+
+### feat: cf-auto-tunnel:reconcile subcommand (manual full-set reconcile) `[tdd]`
+
+A standalone command for the operator: `dokku cf-auto-tunnel:reconcile`
+runs the gather-and-sync code path on demand. Useful for re-converging
+after out-of-band Cloudflare changes or after fixing a credential.
+Identical in-process call path to the lifecycle triggers, without the
+trigger context.
+
+1. `write failing tests`:
+   - `Test_reconcile_subcommand_where_called_expect_gather_then_sync_invoked_in_order`
+   - `Test_reconcile_subcommand_where_sync_returns_zero_failures_expect_exit_zero_and_report_printed`
+   - `Test_reconcile_subcommand_where_sync_returns_per_host_failures_expect_exit_nonzero_and_report_lists_failures`
+   - `Test_reconcile_subcommand_where_lock_is_held_expect_busy_exit_message_with_holding_pid`
+   - `Test_reconcile_subcommand_where_format_json_flag_set_expect_machine_readable_report`
+2. `review` the *The reconciliation model* and *Reconcile invocation points*
+   narrative sections.
+3. `implement the feature`. **As you implement, the moment you think of an
+   untested case, add the test before continuing.**
+4. `confirm all tests pass and that the test suite _completely_ covers all
+   possible edge cases`.
+5. `commit and then` proceed.
+
+### feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) `[tdd]`
+
+Wire three Dokku triggers — `post-create`, `post-domains-update`, and
+`post-delete` — and write the plugin directory's hook files. Each
+hook file is a **2-line `exec` wrapper** that calls into the binary's
+`internal-trigger <event-name>` subcommand; **no logic in Bash**. The
+binary's internal-trigger handler runs the same gather-and-sync path
+the `reconcile` subcommand uses. A deleted app is no longer enumerated,
+so its resources fall out of desired and are pruned — no special
+teardown path, no remembered state.
+
+Plugin directory artifacts created in this task:
+- `plugin/dokku-cf-auto-tunnel/commands` — top-level command dispatcher
+- `plugin/dokku-cf-auto-tunnel/subcommands/set`, `report`, `reconcile`,
+  `config` — each a 2-line `exec` wrapper
+- `plugin/dokku-cf-auto-tunnel/triggers/post-create`,
+  `post-domains-update`, `post-delete` — each a 2-line `exec` wrapper
+- `plugin/dokku-cf-auto-tunnel/plugin.toml` — Dokku's plugin metadata
+
+All wrappers run through `shellcheck` clean (no disables).
+
+1. `write failing tests`:
+   - **Go-side (the internal-trigger subcommand):**
+     - `Test_internal_trigger_post_create_where_a_new_app_with_default_config_expect_gather_and_sync_runs_to_noop_for_that_app`
+     - `Test_internal_trigger_post_create_where_a_new_app_with_private_config_expect_sync_exposes_it`
+     - `Test_internal_trigger_post_domains_update_where_domains_changed_expect_sync_invoked`
+     - `Test_internal_trigger_post_delete_where_previously_private_app_is_gone_expect_sync_removes_its_resources`
+     - `Test_internal_trigger_post_delete_where_app_was_never_exposed_expect_noop_sync`
+     - `Test_internal_trigger_where_sync_fails_expect_failure_surfaced_not_swallowed`
+     - `Test_internal_trigger_where_lock_is_held_expect_busy_exit_clean_no_retry`
+       *(Dokku triggers must not block the host event; report and move
+       on — the next event reconciles)*
+     - `Test_internal_trigger_where_event_name_is_unknown_expect_named_usage_error`
+   - **Shell-side (the wrappers):**
+     - `Test_wrappers_where_shellcheck_run_expect_no_warnings`
+     - `Test_wrapper_where_invoked_with_args_expect_binary_called_with_those_args_appended`
+       *(one smoke test per wrapper; assert via fake binary in test harness)*
+2. `review` the *Architecture*, *The reconciliation model*, *Reconcile
+   invocation points*, and *Failure handling* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
 4. `confirm all tests pass and that the test suite _completely_ covers all
@@ -730,16 +1363,52 @@ is just "gather no longer includes it → reconcile removes it.")
 > `/docs/reviews/{MM}_{commit_hash}_response.md`; agreements → resolve and commit
 > before starting this task.
 
-Write the public README (install incl. the cross-compiled binary + the Dokku
-shim, the exact narrow token scopes as a headline, the three states, the
-reconciliation model and its self-healing/idempotency properties, the manual
-setup of reusable policies, usage, and the explicit scope boundary). Add a
-**manual integration-test checklist** for what unit tests can't (real Cloudflare
-zone: private host gated, public host open, a removed host's resources pruned, an
-unowned record left untouched, the nginx origin hop). Note the intent to PR onto
-Dokku's community plugin list. *Untestable chore.*
+Write the public README. Required sections:
 
-1. `review` the *Distribution*, *Credentials*, *Ownership markers*, and
+- **Install** — installing the Dokku plugin, getting the right
+  cross-compiled `cf-auto-tunnel` binary into
+  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/`, setting up
+  `/var/lib/dokku/data/cf-auto-tunnel/env` (with the exact required keys and
+  the world-readable refusal explained).
+- **The narrow token scope** as a headline, with the exact permissions:
+  `Access: Apps and Policies:Edit`, `DNS:Edit`, `Zone:Read`.
+- **The three states** (`none` / `private` / `public`) and the
+  reconciliation model with its self-healing/idempotency properties.
+- **Manual setup of reusable Access policies** (created once in the
+  Cloudflare dashboard; the binary only references them by name/UUID,
+  never edits membership).
+- **Usage** — `dokku cf-auto-tunnel:set <app> private`,
+  `dokku cf-auto-tunnel:report <app>`,
+  `dokku cf-auto-tunnel:reconcile`,
+  `dokku cf-auto-tunnel:config:set <key> <value>` (plugin-global
+  config), multi-host via `dokku config:set <app>
+  CF_AUTO_TUNNEL_HOST=a.example.com,b.example.com`. Document the
+  `--no-restart` behavior (`:set` toggles exposure without rebuilding
+  the app).
+- **Prerequisite: remotely-managed tunnel.** The binary requires the
+  tunnel to be in **remote-management mode**; explain how to check (or
+  migrate from locally-managed) before installing.
+- **Ownership and the "we are the sole writer" warning** — the binary
+  owns its DNS records (comment `managed-by:cf-auto-tunnel`), its
+  Access apps (name prefix `[cf-auto-tunnel]`), and the tunnel's
+  ingress configuration **wholesale** (any ingress rules added via the
+  Cloudflare dashboard or other tools will be clobbered by the next
+  reconcile).
+- **Explicit scope boundary** — what this tool doesn't do (membership
+  of Access policies, tunnel provisioning, the bundle of features
+  DockFlare ships).
+- **Manual integration-test checklist** for what unit tests can't
+  (real Cloudflare zone: private host gated by Access, public host
+  open, a removed host's resources pruned, an unowned DNS record left
+  untouched and the host's reconcile failed loudly, multi-host
+  expansion, the nginx origin hop, a `flock`-contended second
+  invocation reports busy, the tunnel-configurations PUT round-trip).
+- Note the intent to PR onto Dokku's community plugin list.
+
+*Untestable chore.*
+
+1. `review` the *Distribution*, *Plugin config (global, dual-source)*,
+   *Ownership markers*, *Reconcile invocation points*, and
    *Integration testing — feasibility* narrative sections.
 2. `implement the change`.
 3. `commit and then STOP for review`.
