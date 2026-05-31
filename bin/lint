@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+PLUGIN="${ROOT}/plugin/dokku-cf-auto-tunnel"
+
+echo "==> gofmt"
+unformatted="$(gofmt -l .)"
+if [[ -n "${unformatted}" ]]; then
+  echo "gofmt wants to reformat:" >&2
+  echo "${unformatted}" >&2
+  exit 1
+fi
+
+echo "==> go vet"
+go vet ./...
+
+echo "==> golangci-lint"
+golangci-lint run ./...
+
+echo "==> shellcheck (plugin hooks)"
+shellcheck \
+  "${PLUGIN}/commands" \
+  "${PLUGIN}"/subcommands/* \
+  "${PLUGIN}"/triggers/*
+
+echo "lint: ok"
