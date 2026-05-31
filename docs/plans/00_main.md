@@ -654,9 +654,9 @@ safe on its own.
 
 ## Progress
 
-Last completed commit: `<none yet>`
+Last completed commit: `(pending chore: scaffold)`
 
-- [ ] chore: scaffold repo, go module, license, readme skeleton
+- [x] chore: scaffold repo, go module, license, readme skeleton
 - [ ] test: stand up Go test harness + mock Cloudflare client interface [tdd]
 - [ ] ci: add gofmt + go vet + golangci-lint + shellcheck gate
 - [ ] ci: add GitHub + Forgejo test workflows (with cross-compile build)

@@ -1,0 +1,5 @@
+[plugin]
+description = "Selective Cloudflare Tunnel exposure for Dokku apps (none/private/public)"
+version = "0.0.0-dev"
+[plugin.config]
+  # Plugin-global keys are managed via cf-auto-tunnel:config or the data file.

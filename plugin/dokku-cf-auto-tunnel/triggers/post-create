@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec /var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel internal-trigger post-create "$@"

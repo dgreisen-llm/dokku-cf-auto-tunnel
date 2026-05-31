@@ -1,0 +1,25 @@
+# Binaries
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/plugin/dokku-cf-auto-tunnel/bin/cf-auto-tunnel
+
+# Test and coverage
+*.test
+cover.out
+coverage.out
+*.prof
+
+# Go workspace
+go.work
+go.work.sum
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
