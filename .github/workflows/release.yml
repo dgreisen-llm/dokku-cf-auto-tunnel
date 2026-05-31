@@ -1,0 +1,66 @@
+name: release
+
+# Tag push (e.g. v0.1.0): gate, then GitHub Release + linux/amd64 + linux/arm64 binaries.
+# arm64 covers 64-bit Raspberry Pi OS and typical arm64 servers.
+
+on:
+  push:
+    tags:
+      - "*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install shellcheck
+        run: |
+          curl -fsSL https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz -o /tmp/sc.tar.xz
+          tar -xJf /tmp/sc.tar.xz -C /tmp
+          sudo cp /tmp/shellcheck-v0.10.0/shellcheck /usr/local/bin/
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.62.2
+
+      - name: Lint
+        run: ./bin/lint
+
+      - name: Unit tests
+        run: go test ./...
+
+      - name: Build release binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          export CGO_ENABLED=0
+          for arch in amd64 arm64; do
+            out="dist/cf-auto-tunnel-linux-${arch}"
+            GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="-s -w" \
+              -o "${out}" ./cmd/cf-auto-tunnel/
+            tar -C dist -czf "cf-auto-tunnel_${VERSION}_linux_${arch}.tar.gz" \
+              "cf-auto-tunnel-linux-${arch}"
+          done
+          sha256sum cf-auto-tunnel_*.tar.gz > SHA256SUMS
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            cf-auto-tunnel_*_linux_*.tar.gz
+            SHA256SUMS
