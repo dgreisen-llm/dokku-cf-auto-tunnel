@@ -23,7 +23,8 @@ func (r *Report) set(hostname string, err error) {
 	r.Hosts = append(r.Hosts, HostOutcome{Hostname: hostname, Err: err})
 }
 
-func (r *Report) failed() bool {
+// Failed reports whether any host has a non-nil error.
+func (r *Report) Failed() bool {
 	for _, h := range r.Hosts {
 		if h.Err != nil {
 			return true

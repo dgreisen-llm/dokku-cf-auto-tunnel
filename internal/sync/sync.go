@@ -48,7 +48,7 @@ func Sync(ctx context.Context, desired payload.DesiredSet, cf cloudflare.Client,
 	}
 
 	if !needsAnyWrite(plans, desired, idx, opts) {
-		if report.failed() {
+		if report.Failed() {
 			return report, ErrHostsFailed
 		}
 		return report, nil
@@ -91,7 +91,7 @@ func Sync(ctx context.Context, desired payload.DesiredSet, cf cloudflare.Client,
 		runPhase3(ctx, cf, accountID, opts, p, report)
 	}
 
-	if report.failed() {
+	if report.Failed() {
 		return report, ErrHostsFailed
 	}
 	return report, nil
