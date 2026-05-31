@@ -248,11 +248,17 @@ func runPhase1(ctx context.Context, cf cloudflare.Client, accountID string, opts
 }
 
 func phase2Included(p hostPlan, phase1OK map[string]bool, report *Report) bool {
-	if p.want == nil || report.Outcome(p.hostname) != nil {
+	if p.want == nil || p.foreignDNS {
 		return false
 	}
 	if p.want.State == payload.StatePrivate && (p.phase1CreateAccess || p.phase1UpdateAccessPolicy) {
-		return phase1OK[p.hostname]
+		if !p.inIngress {
+			return phase1OK[p.hostname]
+		}
+		return true
+	}
+	if report.Outcome(p.hostname) != nil {
+		return false
 	}
 	return true
 }

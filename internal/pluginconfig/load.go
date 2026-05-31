@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Paths locates dual-source plugin-global config (overridable in tests).
@@ -77,9 +78,8 @@ func readFileSource(path string) (map[string]string, error) {
 		}
 		return nil, err
 	}
-	mode := info.Mode().Perm()
-	if mode != 0o600 {
-		return nil, fmt.Errorf("%w: %s has mode %04o", ErrInsecureConfigFileMode, path, mode)
+	if err := assertSecureConfigFile(path, info); err != nil {
+		return nil, err
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -117,16 +117,51 @@ func readStoreSource(dir string) (map[string]string, error) {
 	vals := make(map[string]string)
 	for _, key := range allKeys {
 		p := filepath.Join(dir, key)
-		b, err := os.ReadFile(p)
+		info, err := os.Stat(p)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
 			return nil, err
 		}
+		if key == KeyAPIToken {
+			if err := assertSecureConfigFile(p, info); err != nil {
+				return nil, err
+			}
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
 		vals[key] = strings.TrimSpace(string(b))
 	}
 	return vals, nil
+}
+
+func assertSecureConfigFile(path string, info os.FileInfo) error {
+	mode := info.Mode().Perm()
+	if mode != 0o600 {
+		return fmt.Errorf("%w: %s has mode %04o", ErrInsecureConfigFileMode, path, mode)
+	}
+	if requiresRootOwnership(path) {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != 0 {
+			return fmt.Errorf("%w: %s", ErrInsecureConfigFileOwner, path)
+		}
+	}
+	return nil
+}
+
+// RequiresRootOwnershipForTest exposes requiresRootOwnership for tests.
+func RequiresRootOwnershipForTest(path string) bool {
+	return requiresRootOwnership(path)
+}
+
+// requiresRootOwnership is true for installed Dokku paths (not test temp dirs).
+func requiresRootOwnership(path string) bool {
+	p := filepath.Clean(path)
+	def := DefaultPaths()
+	store := filepath.Clean(def.StoreDir)
+	return p == filepath.Clean(def.DataFile) || strings.HasPrefix(p, store+string(filepath.Separator))
 }
 
 // RedactedSummary returns a debug-safe summary without the API token.
@@ -143,6 +178,9 @@ var ErrRequiredKeyMissing = errors.New("required key missing from both sources")
 
 // ErrInsecureConfigFileMode means the config file is not mode 0600.
 var ErrInsecureConfigFileMode = errors.New("config file must be mode 0600")
+
+// ErrInsecureConfigFileOwner means the config file is not owned by root.
+var ErrInsecureConfigFileOwner = errors.New("config file must be owned by root")
 
 // ErrMalformedConfigFile means the KEY=value file could not be parsed.
 var ErrMalformedConfigFile = errors.New("malformed config file")

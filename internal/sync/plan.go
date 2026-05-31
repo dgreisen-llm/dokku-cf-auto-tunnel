@@ -110,7 +110,8 @@ func policyDrift(app *cloudflare.AccessApp, wantPolicy string) bool {
 		return false
 	}
 	if len(app.PolicyIDs) == 0 {
-		return true
+		// List response omitted policy attachments; do not assume drift (see review C1).
+		return false
 	}
 	return app.PolicyIDs[0] != wantPolicy
 }

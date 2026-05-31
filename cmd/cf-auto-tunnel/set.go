@@ -51,8 +51,8 @@ func (rt *Runtime) validateSetArgs(ctx context.Context, app, state, policyFlag s
 	default:
 		return fmt.Errorf("invalid state %q", state)
 	}
-	if state == "public" && policyFlag != "" {
-		return fmt.Errorf("public state must not set --policy")
+	if policyFlag != "" && (state == "public" || state == "none") {
+		return fmt.Errorf("state %q must not set --policy", state)
 	}
 	apps, err := rt.listApps(ctx)
 	if err != nil {

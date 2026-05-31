@@ -104,7 +104,7 @@ func (rt *Runtime) configGet(ctx context.Context, args []string) int {
 		if res.Key == pluginconfig.KeyAPIToken {
 			display = "<redacted>"
 		}
-		_, _ = fmt.Fprintf(rt.Out, "%s=%s\n", res.Key, display)
+		_, _ = fmt.Fprintf(rt.Out, "%s=%s (source: store)\n", res.Key, display)
 	}
 	return 0
 }

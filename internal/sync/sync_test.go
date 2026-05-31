@@ -3,6 +3,7 @@ package sync_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/cloudflare"
@@ -95,6 +96,84 @@ func (f *failCreateDNSOnHost) CreateDNSRecord(ctx context.Context, zoneID string
 		return "", cloudflare.ErrSentinel
 	}
 	return f.MockClient.CreateDNSRecord(ctx, zoneID, req)
+}
+
+type failUpdateOnHost struct {
+	*cloudflare.MockClient
+	hostname string
+}
+
+func (f *failUpdateOnHost) UpdateAccessApp(ctx context.Context, accountID, appID string, req cloudflare.UpdateAccessAppRequest) error {
+	for _, app := range f.mustListApps() {
+		if app.ID == appID {
+			if host, ok := hostFromAccessNameForTest(app.Name); ok && host == f.hostname {
+				return cloudflare.ErrSentinel
+			}
+		}
+	}
+	return f.MockClient.UpdateAccessApp(ctx, accountID, appID, req)
+}
+
+func (f *failUpdateOnHost) mustListApps() []cloudflare.AccessApp {
+	if v, ok := f.Responses["ListAccessApps"].([]cloudflare.AccessApp); ok {
+		return v
+	}
+	return nil
+}
+
+func hostFromAccessNameForTest(name string) (string, bool) {
+	if !cloudflare.OwnedAccessApp(name) {
+		return "", false
+	}
+	return strings.TrimPrefix(name, cloudflare.AccessAppNamePrefix), true
+}
+
+func Test_sync_where_existing_private_in_ingress_and_policy_update_fails_expect_host_still_in_phase2_PUT(t *testing.T) {
+	m := &failUpdateOnHost{MockClient: cloudflare.NewMockClient(), hostname: "app.example.com"}
+	const newPolicy = "pol-new"
+	name := cloudflare.FormatAccessAppName("app.example.com")
+	m.ProgramResponse("ListAccessApps", []cloudflare.AccessApp{{ID: "app1", Name: name, PolicyIDs: []string{"pol-old"}}})
+	m.ProgramResponse("GetTunnelConfiguration", &cloudflare.TunnelConfiguration{
+		Ingress: []cloudflare.IngressRule{
+			{Hostname: "app.example.com", Service: "http://localhost:80"},
+			{Service: "http_status:404"},
+		},
+	})
+	m.ProgramResponse("ListDNSRecords:"+testZone, []cloudflare.DNSRecord{
+		{ID: "dns1", Name: "app.example.com", Comment: cloudflare.DNSCommentPrefix},
+	})
+	m.ProgramResponse("ListPolicies", []cloudflare.Policy{{ID: newPolicy}, {ID: "pol-old"}})
+
+	ent := privateEntry("app.example.com")
+	ent.Policy = newPolicy
+	report, err := sync.Sync(context.Background(), payload.DesiredSet{Entries: []payload.Entry{ent}}, m, testOpts())
+	if err == nil {
+		t.Fatal("expected host failure")
+	}
+	if report.Outcome("app.example.com") == nil {
+		t.Fatal("expected per-host error")
+	}
+	if containsMethod(cloudflare.MethodNames(m.CallsSnapshot()), "PutTunnelConfiguration") {
+		if !sync.HostnameInPut(m.CallsSnapshot(), "app.example.com") {
+			t.Fatal("when ingress PUT runs, host must not be dropped after failed policy update")
+		}
+	}
+}
+
+func Test_sync_where_access_list_omits_policy_ids_expect_no_phantom_policy_update(t *testing.T) {
+	m := cloudflare.NewMockClient()
+	name := cloudflare.FormatAccessAppName("app.example.com")
+	m.ProgramResponse("ListAccessApps", []cloudflare.AccessApp{{ID: "app1", Name: name}})
+	programConvergedPrivate(m, "app.example.com")
+	m.ProgramResponse("ListAccessApps", []cloudflare.AccessApp{{ID: "app1", Name: name}})
+
+	_, err := sync.Sync(context.Background(), payload.DesiredSet{Entries: []payload.Entry{privateEntry("app.example.com")}}, m, testOpts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsMethod(cloudflare.MethodNames(m.CallsSnapshot()), "UpdateAccessApp") {
+		t.Fatal("must not update policy when list omits attachments")
+	}
 }
 
 func Test_sync_where_a_new_private_host_is_added_expect_access_app_create_in_phase1_ingress_PUT_in_phase2_dns_create_in_phase3(t *testing.T) {

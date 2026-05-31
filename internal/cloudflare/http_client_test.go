@@ -183,6 +183,25 @@ func Test_delete_access_app_where_api_errors_expect_clear_surfaced_error(t *test
 	}
 }
 
+func Test_list_access_apps_where_api_returns_policies_expect_policy_ids_on_result(t *testing.T) {
+	ctx := context.Background()
+	c, _ := setupClient(t, "tok", func(api *testAPI, _ *httptest.Server) {
+		api.handlers["GET /accounts/acct/access/apps"] = func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, envelopeJSON(true, []map[string]any{
+				{
+					"id":       "app-1",
+					"name":     "[cf-auto-tunnel] h.example.com",
+					"policies": []map[string]string{{"id": "pol-abc"}},
+				},
+			}, &resultInfoJSON{Page: 1, TotalPages: 1}))
+		}
+	})
+	apps, err := c.ListAccessApps(ctx, "acct")
+	if err != nil || len(apps) != 1 || apps[0].PolicyIDs[0] != "pol-abc" {
+		t.Fatalf("apps=%v err=%v", apps, err)
+	}
+}
+
 func Test_list_access_apps_where_called_expect_iterated_through_all_pages(t *testing.T) {
 	ctx := context.Background()
 	c, _ := setupClient(t, "tok", func(api *testAPI, _ *httptest.Server) {

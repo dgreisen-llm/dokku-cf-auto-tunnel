@@ -193,6 +193,31 @@ func Test_load_plugin_config_where_lock_path_unset_expect_default_var_run_cf_aut
 	}
 }
 
+func Test_load_plugin_config_where_store_api_token_is_world_readable_expect_refusal(t *testing.T) {
+	paths, _, store := testPaths(t)
+	writeStoreKey(t, store, pluginconfig.KeyAPIToken, "secret")
+	tokenPath := filepath.Join(store, pluginconfig.KeyAPIToken)
+	if err := os.Chmod(tokenPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := pluginconfig.Load(paths)
+	if !errors.Is(err, pluginconfig.ErrInsecureConfigFileMode) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func Test_requiresRootOwnership_where_installed_data_file_expect_true(t *testing.T) {
+	if !pluginconfig.RequiresRootOwnershipForTest(pluginconfig.DefaultPaths().DataFile) {
+		t.Fatal("expected production data file path to require root ownership")
+	}
+}
+
+func Test_requiresRootOwnership_where_temp_file_expect_false(t *testing.T) {
+	if pluginconfig.RequiresRootOwnershipForTest(filepath.Join(t.TempDir(), "config")) {
+		t.Fatal("temp config should not require root ownership check")
+	}
+}
+
 func Test_load_plugin_config_where_file_is_malformed_expect_clear_parse_error(t *testing.T) {
 	paths, file, _ := testPaths(t)
 	writeFile(t, file, "not-a-valid-line\n", 0o600)

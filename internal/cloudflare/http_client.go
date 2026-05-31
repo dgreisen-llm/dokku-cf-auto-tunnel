@@ -127,14 +127,11 @@ func (c *HTTPClient) ListAccessApps(ctx context.Context, accountID string) ([]Ac
 		}
 		var out []AccessApp
 		for _, raw := range items {
-			var row struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-			}
-			if err := json.Unmarshal(raw, &row); err != nil {
+			app, err := decodeAccessAppListItem(raw)
+			if err != nil {
 				return nil, false, err
 			}
-			out = append(out, AccessApp{ID: row.ID, Name: row.Name})
+			out = append(out, app)
 		}
 		more := info != nil && page < info.TotalPages
 		return out, more, nil
@@ -283,25 +280,31 @@ func (c *HTTPClient) PutTunnelConfiguration(ctx context.Context, accountID, tunn
 }
 
 func (c *HTTPClient) ListAccounts(ctx context.Context) ([]Account, error) {
-	resp, err := c.do(ctx, http.MethodGet, "/accounts", nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	items, _, err := decodeEnvelopeList(resp)
-	if err != nil {
-		return nil, err
-	}
-	var out []Account
-	for _, raw := range items {
-		var row struct {
-			ID string `json:"id"`
+	return paginate(ctx, func(page int) ([]Account, bool, error) {
+		q := url.Values{}
+		q.Set("page", fmt.Sprintf("%d", page))
+		q.Set("per_page", "50")
+		resp, err := c.do(ctx, http.MethodGet, "/accounts", q, nil)
+		if err != nil {
+			return nil, false, err
 		}
-		if err := json.Unmarshal(raw, &row); err != nil {
-			return nil, err
+		items, info, err := decodeEnvelopeList(resp)
+		if err != nil {
+			return nil, false, err
 		}
-		out = append(out, Account{ID: row.ID})
-	}
-	return out, nil
+		var out []Account
+		for _, raw := range items {
+			var row struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(raw, &row); err != nil {
+				return nil, false, err
+			}
+			out = append(out, Account{ID: row.ID})
+		}
+		more := info != nil && page < info.TotalPages
+		return out, more, nil
+	})
 }
 
 func (c *HTTPClient) ListZones(ctx context.Context) ([]Zone, error) {

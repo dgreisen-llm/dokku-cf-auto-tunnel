@@ -51,5 +51,5 @@ func hostFromAccessName(name string) (string, bool) {
 }
 
 func dnsRecordHost(name string) string {
-	return strings.TrimSuffix(name, ".")
+	return strings.ToLower(strings.TrimSuffix(name, "."))
 }

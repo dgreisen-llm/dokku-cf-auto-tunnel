@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,11 +55,6 @@ func (rt *Runtime) runReconcile(ctx context.Context, captureReport bool) (*sync.
 	}
 	release, err := lock.Acquire(cfg.LockPath)
 	if err != nil {
-		var busy lock.ErrBusy
-		if errors.As(err, &busy) {
-			_, _ = fmt.Fprintf(rt.ErrOut, "cf-auto-tunnel: already running (pid %d)\n", busy.HoldingPID)
-			return nil, 1, err
-		}
 		return nil, 1, err
 	}
 	defer release()

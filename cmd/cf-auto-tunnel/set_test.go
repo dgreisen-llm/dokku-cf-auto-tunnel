@@ -93,6 +93,18 @@ func Test_set_where_state_is_public_with_a_policy_flag_expect_rejection_before_a
 	}
 }
 
+func Test_set_where_state_is_none_with_policy_flag_expect_rejection_before_any_config_write(t *testing.T) {
+	r := &testRunner{apps: []string{"myapp"}}
+	rt := newTestRuntime(t, r)
+	code, _, errOut := runRT(t, rt, []string{"set", "myapp", "none", "--policy", "x"})
+	if code == 0 {
+		t.Fatal("expected failure")
+	}
+	if !strings.Contains(errOut, "none") {
+		t.Fatalf("errOut=%q", errOut)
+	}
+}
+
 func Test_set_where_state_is_an_unknown_value_expect_rejection_before_any_config_write(t *testing.T) {
 	r := &testRunner{apps: []string{"myapp"}}
 	rt := newTestRuntime(t, r)
