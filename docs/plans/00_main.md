@@ -654,10 +654,10 @@ safe on its own.
 
 ## Progress
 
-Last completed commit: `(pending chore: scaffold)`
+Last completed commit: `390f68c`
 
 - [x] chore: scaffold repo, go module, license, readme skeleton
-- [ ] test: stand up Go test harness + mock Cloudflare client interface [tdd]
+- [x] test: stand up Go test harness + mock Cloudflare client interface [tdd]
 - [ ] ci: add gofmt + go vet + golangci-lint + shellcheck gate
 - [ ] ci: add GitHub + Forgejo test workflows (with cross-compile build)
 - [ ] chore: add pre-commit hook running go test + linters
