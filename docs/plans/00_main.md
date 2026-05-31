@@ -654,7 +654,7 @@ safe on its own.
 
 ## Progress
 
-Last completed commit: `aba0254`
+Last completed commit: `(pending docs commit)`
 
 - [x] chore: scaffold repo, go module, license, readme skeleton
 - [x] test: stand up Go test harness + mock Cloudflare client interface [tdd]
@@ -662,22 +662,22 @@ Last completed commit: `aba0254`
 - [x] ci: add GitHub + Forgejo test workflows (with cross-compile build)
 - [x] chore: add pre-commit hook running go test + linters
 - [x] **— CLAUDE REVIEW checkpoint (infrastructure) —**
-- [ ] feat: payload types + validation (Entry, DesiredSet, State enum) [tdd]
-- [ ] feat: plugin config loader (dual-source: file + dokku properties store) [tdd]
-- [ ] feat: flock(2) advisory lock (acquire / busy-exit / crash-clean) [tdd]
-- [ ] feat: Cloudflare API client + mock (Access apps, policies, DNS, tunnel configurations) [tdd]
-- [ ] feat: resolve policy name to UUID [tdd]
-- [ ] feat: resolve zone-id from hostname suffix [tdd]
-- [ ] feat: ownership-scoped actual-state query (owned resources only) [tdd]
-- [ ] **— CLAUDE REVIEW checkpoint (primitives) —**
-- [ ] feat: sync three-phase reconcile (diff, phases, best-effort, report) [tdd]
-- [ ] feat: Dokku marshaller (gather DesiredSet from dokku config) [tdd]
-- [ ] feat: cf-auto-tunnel:report subcommand (read platform state) [tdd]
-- [ ] feat: cf-auto-tunnel:set subcommand (validate, --no-restart config write, reconcile) [tdd]
-- [ ] feat: cf-auto-tunnel:config subcommand (manage plugin-global config) [tdd]
-- [ ] feat: cf-auto-tunnel:reconcile subcommand (manual full-set reconcile) [tdd]
-- [ ] feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) [tdd]
-- [ ] **— CLAUDE REVIEW checkpoint (feature complete) —**
+- [x] feat: payload types + validation (Entry, DesiredSet, State enum) [tdd]
+- [x] feat: plugin config loader (dual-source: file + dokku properties store) [tdd]
+- [x] feat: flock(2) advisory lock (acquire / busy-exit / crash-clean) [tdd]
+- [x] feat: Cloudflare API client + mock (Access apps, policies, DNS, tunnel configurations) [tdd]
+- [x] feat: resolve policy name to UUID [tdd]
+- [x] feat: resolve zone-id from hostname suffix [tdd]
+- [x] feat: ownership-scoped actual-state query (owned resources only) [tdd]
+- [x] **— CLAUDE REVIEW checkpoint (primitives) —**
+- [x] feat: sync three-phase reconcile (diff, phases, best-effort, report) [tdd]
+- [x] feat: Dokku marshaller (gather DesiredSet from dokku config) [tdd]
+- [x] feat: cf-auto-tunnel:report subcommand (read platform state) [tdd]
+- [x] feat: cf-auto-tunnel:set subcommand (validate, --no-restart config write, reconcile) [tdd]
+- [x] feat: cf-auto-tunnel:config subcommand (manage plugin-global config) [tdd]
+- [x] feat: cf-auto-tunnel:reconcile subcommand (manual full-set reconcile) [tdd]
+- [x] feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) [tdd]
+- [x] **— CLAUDE REVIEW checkpoint (feature complete) —**
 - [ ] docs: README, manual integration-test checklist, plugin-list note
 - [ ] **— CLAUDE REVIEW checkpoint (release docs) —**
 - [ ] **— HUMAN REVIEW checkpoint (release readiness) —**
