@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "${ROOT}"
+
+export PATH="${HOME}/.local/go/bin:${HOME}/.local/bin:${PATH}"
+
+"${ROOT}/bin/lint"
+go test ./...

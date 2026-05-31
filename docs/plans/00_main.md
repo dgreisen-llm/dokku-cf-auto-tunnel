@@ -654,13 +654,13 @@ safe on its own.
 
 ## Progress
 
-Last completed commit: `d03f583`
+Last completed commit: `c53cf0b`
 
 - [x] chore: scaffold repo, go module, license, readme skeleton
 - [x] test: stand up Go test harness + mock Cloudflare client interface [tdd]
 - [x] ci: add gofmt + go vet + golangci-lint + shellcheck gate
-- [ ] ci: add GitHub + Forgejo test workflows (with cross-compile build)
-- [ ] chore: add pre-commit hook running go test + linters
+- [x] ci: add GitHub + Forgejo test workflows (with cross-compile build)
+- [x] chore: add pre-commit hook running go test + linters
 - [ ] **— CLAUDE REVIEW checkpoint (infrastructure) —**
 - [ ] feat: payload types + validation (Entry, DesiredSet, State enum) [tdd]
 - [ ] feat: plugin config loader (dual-source: file + dokku properties store) [tdd]

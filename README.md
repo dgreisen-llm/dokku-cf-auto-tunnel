@@ -18,6 +18,14 @@ is implemented.
   that owns Cloudflare resources under the `[cf-auto-tunnel]` and
   `managed-by:cf-auto-tunnel` namespaces.
 
+## Development
+
+Install the pre-commit hook (runs `bin/lint` and `go test ./...` before each commit):
+
+```bash
+./bin/install-git-hooks
+```
+
 ## Status
 
 Under active development. See `docs/plans/00_main.md` for the implementation plan.
