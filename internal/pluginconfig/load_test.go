@@ -29,6 +29,10 @@ func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	if err := os.WriteFile(path, []byte(content), mode); err != nil {
 		t.Fatal(err)
 	}
+	// Apply mode explicitly: umask on CI/dev machines can mask bits set only via WriteFile.
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func writeStoreKey(t *testing.T, storeDir, key, value string) {
