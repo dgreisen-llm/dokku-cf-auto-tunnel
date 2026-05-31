@@ -165,8 +165,9 @@ repo:
    broader token. Access apps are **deny-by-default** (why
    create-before-route is safe). All Cloudflare calls **pin an explicit
    API version** (`https://api.cloudflare.com/client/v4`). The plugin
-   config file is **root-owned, mode 0600**; the binary refuses to
-   read a world-readable config file. Credentials never leak into
+   config file is **root-owned, mode exactly 0600**; the binary
+   refuses to start if mode is anything else (any read or write bits
+   for group or world is a refusal). Credentials never leak into
    output, panics, or error messages.
 
 ## Architecture — what requires reading multiple files to understand

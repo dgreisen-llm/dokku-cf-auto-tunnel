@@ -208,8 +208,9 @@ The reconcile-and-self-heal claim is only true if something *runs* the
 binary when the desired set might have changed. The Dokku plugin wires
 four trigger paths plus two user-facing commands, **all** of which take
 the same in-process path: the binary's main loop calls
-`marshal.Gather(...)` to collect the complete desired set from every
-app, then `sync.Sync(...)` to reconcile. There is no per-event delta and
+`marshal/dokku.Gather(...)` (or another platform marshaller's `Gather`)
+to collect the complete desired set from every app, then `sync.Sync(...)`
+to reconcile. There is no per-event delta and
 no "do just this one thing" operation — everything is full
 reconciliation.
 
@@ -540,10 +541,10 @@ Keys:
   `/var/run/cf-auto-tunnel.lock`.
 
 The file source check is permissions-aware: the binary **refuses to
-start if the config file is world-readable** (or group-readable by an
-unexpected group). Cheap to check, severe failure mode if leaked.
-Credentials never appear in logs, error messages, panics, or the
-per-host report — verified per-path on every output emitter.
+start if the config file's mode is not exactly `0600`** (no read or
+write bits for group or world). Crisp check, severe failure mode if
+leaked. Credentials never appear in logs, error messages, panics, or
+the per-host report — verified per-path on every output emitter.
 
 ### Distribution
 
@@ -671,9 +672,9 @@ Last completed commit: `<none yet>`
 - [ ] **— CLAUDE REVIEW checkpoint (primitives) —**
 - [ ] feat: sync three-phase reconcile (diff, phases, best-effort, report) [tdd]
 - [ ] feat: Dokku marshaller (gather DesiredSet from dokku config) [tdd]
-- [ ] feat: cf-auto-tunnel:set subcommand (validate, --no-restart config write, reconcile) [tdd]
 - [ ] feat: cf-auto-tunnel:report subcommand (read platform state) [tdd]
-- [ ] feat: cf-auto-tunnel:config subcommand (manage plugin-global config via properties store) [tdd]
+- [ ] feat: cf-auto-tunnel:set subcommand (validate, --no-restart config write, reconcile) [tdd]
+- [ ] feat: cf-auto-tunnel:config subcommand (manage plugin-global config) [tdd]
 - [ ] feat: cf-auto-tunnel:reconcile subcommand (manual full-set reconcile) [tdd]
 - [ ] feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) [tdd]
 - [ ] **— CLAUDE REVIEW checkpoint (feature complete) —**
@@ -708,14 +709,30 @@ Initialise the repo:
     loader (file + Dokku properties store).
   - `internal/lock/` — the `flock(2)` advisory lock wrapper.
   - `plugin/dokku-cf-auto-tunnel/` — the Dokku plugin's installable
-    directory (will hold `plugin.toml`, `commands`, `subcommands/`,
-    `triggers/`, and `bin/cf-auto-tunnel` at install time). Hook
-    files are 2-line `exec` wrappers, no logic.
+    directory. Contains `plugin.toml` (Dokku plugin metadata), and the
+    full set of hook wrappers in their **final form** (2-line `exec`
+    scripts; written here, not later, so `shellcheck` has real files
+    from the first lint commit onward): `commands`,
+    `subcommands/{set,report,reconcile,config}`,
+    `triggers/{post-create,post-domains-update,post-delete}`. The
+    binary lands at `bin/cf-auto-tunnel` at install time (the
+    directory exists in the repo; the binary itself is built by CI).
+    The hook wrappers *reference* the binary, but their text is fully
+    valid Bash whether the binary exists at lint time or not — they
+    pass `shellcheck` cleanly regardless.
 - `.gitattributes` enforcing `* text eol=lf` (so the plugin hook scripts
   never get CRLF and break on Linux).
 
 `CLAUDE.md` already matches the Go architecture (rewritten as part of
-this plan revision) — no edit needed in this commit. *Untestable chore.*
+this plan revision) — no edit needed in this commit.
+
+> **Note on hook wrappers:** the *lifecycle triggers + plugin hook
+> wrappers* task at the end of the plan implements the binary-side
+> `internal-trigger` subcommand and adds the smoke tests for the
+> wrappers. The wrapper *files themselves* live here in scaffold
+> because the lint gate needs them to exist from commit 1.
+
+*Untestable chore.*
 
 1. `review` the *Architecture* and *Distribution* narrative sections.
 2. `implement the change` — files and directory skeleton.
@@ -847,8 +864,12 @@ the write path is built in that task, this task only reads.
    - `Test_load_plugin_config_where_required_key_in_neither_source_expect_named_error`
    - `Test_load_plugin_config_where_optional_key_in_neither_expect_default_or_empty`
    - `Test_load_plugin_config_where_token_set_expect_token_absent_from_any_output`
+   - `Test_load_plugin_config_where_file_mode_is_0600_expect_ok`
    - `Test_load_plugin_config_where_file_is_world_readable_expect_refusal_with_clear_error`
-     *(security: file holds the token; world-readable is refuse-to-start)*
+   - `Test_load_plugin_config_where_file_is_group_readable_expect_refusal_with_clear_error`
+   - `Test_load_plugin_config_where_file_has_extra_write_bits_expect_refusal_with_clear_error`
+     *(security: file holds the token; anything stricter-than-0600 is
+     refuse-to-start; one test per loose-bit class)*
    - `Test_load_plugin_config_where_file_is_missing_but_store_has_everything_expect_ok`
      *(file-absent is fine if the store covers everything; only error if both missing required key)*
    - `Test_load_plugin_config_where_lock_path_unset_expect_default_var_run_cf_auto_tunnel_lock`
@@ -916,6 +937,10 @@ token out of every output path.
    - `Test_list_access_apps_where_called_expect_iterated_through_all_pages`
      *(pagination — two-page fixture proves the loop)*
    - `Test_create_dns_record_where_called_expect_ownership_comment_set`
+   - `Test_create_dns_record_where_called_expect_CNAME_record_type_pointing_at_tunnel_uuid_cfargotunnel_com`
+     *(shape check: the record must be a CNAME with `content =
+     <TunnelID>.cfargotunnel.com` — the routing-to-tunnel mechanism;
+     fixtures pinned at build time per the re-verification checklist)*
    - `Test_list_dns_where_called_expect_filtered_by_comment_startswith`
    - `Test_list_dns_where_results_span_pages_expect_all_pages_returned`
    - `Test_delete_dns_record_where_id_known_expect_success_and_correct_endpoint`
@@ -1118,6 +1143,24 @@ that host loudly, never overwrite. Build a `Report` with per-host
      - `Test_sync_where_previous_run_left_orphan_access_apps_for_desired_hosts_expect_phase1_skips_create_phase3_uses_existing`
        *(the idempotent-resume case)*
      - `Test_sync_where_previous_run_left_orphan_dns_records_for_desired_hosts_expect_no_duplicate_create_in_phase3`
+   - **Policy drift on an existing private host** (self-healing
+     headline property; without this test, implementers may treat
+     Access apps as create-only and leave stale policy attachments):
+     - `Test_sync_where_existing_private_host_has_policy_uuid_drift_expect_access_app_policy_attachment_updated_to_new_uuid_without_ungated_window`
+       *(assert via mock call order that the attachment update happens
+       before any DNS-record touch — the gate must remain valid at
+       every instant)*
+   - **Hostname change (one app's domain changed; add+remove in one
+     reconcile):**
+     - `Test_sync_where_one_desired_hostname_replaces_another_for_the_same_app_expect_old_resources_removed_and_new_created_in_one_reconcile`
+       *(the post-domains-update payoff: the diff has one add and one
+       remove; phase 2's PUT replaces ingress with the new list)*
+   - **Preflight / framework-level failures:**
+     - `Test_sync_where_account_id_unset_and_token_has_multiple_accounts_expect_clear_framework_error_before_any_write`
+       *(multi-account introspection guard; sync refuses to pick
+       silently)*
+     - `Test_sync_where_account_id_unset_and_token_has_exactly_one_account_expect_that_account_used`
+     - `Test_sync_where_account_id_unset_and_list_accounts_call_fails_expect_framework_error`
 2. `review` the *Cloudflare API call ordering*, *The reconciliation model*,
    *Failure handling*, *Ownership markers*, and *The three states*
    narrative sections.
@@ -1273,8 +1316,8 @@ the read side.
      *(unset on the store side doesn't touch the file — that would be
      surprising; tell the user where the value actually lives)*
    - `Test_config_list_where_called_expect_every_key_listed_with_source_and_redacted_token`
-   - `Test_config_list_where_world_readable_file_expect_loud_warning_and_refusal`
-     *(the same permissions check that the loader does — fail loudly)*
+   - `Test_config_list_where_file_mode_is_not_0600_expect_loud_refusal_naming_the_offending_mode`
+     *(the same permissions check the loader does — fail loudly)*
 2. `review` the *Plugin config (global, dual-source)* narrative section.
 3. `implement the feature`. **As you implement, the moment you think of an
    untested case, add the test before continuing.**
@@ -1306,24 +1349,26 @@ trigger context.
 
 ### feat: lifecycle triggers + plugin hook wrappers (post-create, post-domains-update, post-delete) `[tdd]`
 
-Wire three Dokku triggers — `post-create`, `post-domains-update`, and
-`post-delete` — and write the plugin directory's hook files. Each
-hook file is a **2-line `exec` wrapper** that calls into the binary's
-`internal-trigger <event-name>` subcommand; **no logic in Bash**. The
-binary's internal-trigger handler runs the same gather-and-sync path
-the `reconcile` subcommand uses. A deleted app is no longer enumerated,
+Implement the binary-side `internal-trigger <event-name> [<app>]`
+subcommand that the plugin's hook wrappers exec into. The wrapper
+*files* already exist in `plugin/dokku-cf-auto-tunnel/` (created in
+the scaffold commit so `shellcheck` had real files from the start).
+This task is where the wrappers actually do something: the binary's
+`internal-trigger` handler runs the same gather-and-sync path the
+`reconcile` subcommand uses. A deleted app is no longer enumerated,
 so its resources fall out of desired and are pruned — no special
 teardown path, no remembered state.
 
-Plugin directory artifacts created in this task:
-- `plugin/dokku-cf-auto-tunnel/commands` — top-level command dispatcher
-- `plugin/dokku-cf-auto-tunnel/subcommands/set`, `report`, `reconcile`,
-  `config` — each a 2-line `exec` wrapper
-- `plugin/dokku-cf-auto-tunnel/triggers/post-create`,
-  `post-domains-update`, `post-delete` — each a 2-line `exec` wrapper
-- `plugin/dokku-cf-auto-tunnel/plugin.toml` — Dokku's plugin metadata
+Verify (don't recreate) that the plugin directory still has its full
+set of wrappers (from scaffold):
+- `commands` — top-level dispatcher
+- `subcommands/{set,report,reconcile,config}` — user-command wrappers
+- `triggers/{post-create,post-domains-update,post-delete}` — lifecycle
+  wrappers (each exec's `cf-auto-tunnel internal-trigger <event> "$@"`)
+- `plugin.toml` — Dokku plugin metadata
 
-All wrappers run through `shellcheck` clean (no disables).
+All wrappers run through `shellcheck` clean (no disables) — already
+enforced by the lint gate.
 
 1. `write failing tests`:
    - **Go-side (the internal-trigger subcommand):**
@@ -1337,10 +1382,17 @@ All wrappers run through `shellcheck` clean (no disables).
        *(Dokku triggers must not block the host event; report and move
        on — the next event reconciles)*
      - `Test_internal_trigger_where_event_name_is_unknown_expect_named_usage_error`
-   - **Shell-side (the wrappers):**
-     - `Test_wrappers_where_shellcheck_run_expect_no_warnings`
-     - `Test_wrapper_where_invoked_with_args_expect_binary_called_with_those_args_appended`
-       *(one smoke test per wrapper; assert via fake binary in test harness)*
+   - **Shell-side (the wrappers, as table-driven Go subtests with a fake
+     binary on `PATH` recording argv):**
+     - `Test_wrappers_where_shellcheck_run_expect_no_warnings_on_all_files`
+     - `Test_wrapper_commands_where_invoked_with_args_expect_binary_called_with_those_args_appended`
+     - `Test_wrapper_subcommand_set_where_invoked_expect_binary_called_with_cf_auto_tunnel_set_subcommand_and_args`
+     - `Test_wrapper_subcommand_report_where_invoked_expect_binary_called_with_cf_auto_tunnel_report_subcommand_and_args`
+     - `Test_wrapper_subcommand_reconcile_where_invoked_expect_binary_called_with_cf_auto_tunnel_reconcile_subcommand_and_args`
+     - `Test_wrapper_subcommand_config_where_invoked_expect_binary_called_with_cf_auto_tunnel_config_subcommand_and_args`
+     - `Test_wrapper_trigger_post_create_where_invoked_expect_binary_called_with_internal_trigger_post_create_and_args`
+     - `Test_wrapper_trigger_post_domains_update_where_invoked_expect_binary_called_with_internal_trigger_post_domains_update_and_args`
+     - `Test_wrapper_trigger_post_delete_where_invoked_expect_binary_called_with_internal_trigger_post_delete_and_args`
 2. `review` the *Architecture*, *The reconciliation model*, *Reconcile
    invocation points*, and *Failure handling* narrative sections.
 3. `implement the feature`. **As you implement, the moment you think of an
@@ -1367,11 +1419,16 @@ Write the public README. Required sections:
 
 - **Install** — installing the Dokku plugin, getting the right
   cross-compiled `cf-auto-tunnel` binary into
-  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/`, setting up
-  `/var/lib/dokku/data/cf-auto-tunnel/env` (with the exact required keys and
-  the world-readable refusal explained).
+  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/`, setting
+  up the plugin-global config — either the `KEY=value` file at
+  `/var/lib/dokku/data/cf-auto-tunnel/config` (mode 0600 root:root,
+  Ansible-templatable) **or** via `dokku cf-auto-tunnel:config:set`
+  (the dual-source rule, with the same keys listed in *Plugin config
+  (global, dual-source)*). Document the mode-0600 refusal explicitly.
 - **The narrow token scope** as a headline, with the exact permissions:
-  `Access: Apps and Policies:Edit`, `DNS:Edit`, `Zone:Read`.
+  `Access: Apps and Policies:Edit`, `DNS:Edit`, `Zone:Read`,
+  **`Cloudflare Tunnel:Edit`** (required for the tunnel-configurations
+  API used to manage ingress). Nothing else.
 - **The three states** (`none` / `private` / `public`) and the
   reconciliation model with its self-healing/idempotency properties.
 - **Manual setup of reusable Access policies** (created once in the
