@@ -5,12 +5,14 @@ import "context"
 // Client is the Cloudflare API surface used by sync.
 type Client interface {
 	CreateAccessApp(ctx context.Context, accountID string, req CreateAccessAppRequest) (appID string, err error)
+	UpdateAccessApp(ctx context.Context, accountID, appID string, req UpdateAccessAppRequest) error
 	DeleteAccessApp(ctx context.Context, accountID, appID string) error
 	ListAccessApps(ctx context.Context, accountID string) ([]AccessApp, error)
 	ListPolicies(ctx context.Context, accountID string) ([]Policy, error)
 	CreateDNSRecord(ctx context.Context, zoneID string, req CreateDNSRecordRequest) (recordID string, err error)
 	DeleteDNSRecord(ctx context.Context, zoneID, recordID string) error
 	ListDNSRecords(ctx context.Context, zoneID, commentPrefix string) ([]DNSRecord, error)
+	ListDNSRecordsByName(ctx context.Context, zoneID, hostname string) ([]DNSRecord, error)
 	GetTunnelConfiguration(ctx context.Context, accountID, tunnelID string) (*TunnelConfiguration, error)
 	PutTunnelConfiguration(ctx context.Context, accountID, tunnelID string, ingress []IngressRule) error
 	ListAccounts(ctx context.Context) ([]Account, error)
@@ -24,10 +26,16 @@ type CreateAccessAppRequest struct {
 	PolicyID string
 }
 
+// UpdateAccessAppRequest updates a self-hosted Access app (policy attachment).
+type UpdateAccessAppRequest struct {
+	PolicyID string
+}
+
 // AccessApp is a minimal Access application from list responses.
 type AccessApp struct {
-	ID   string
-	Name string
+	ID        string
+	Name      string
+	PolicyIDs []string
 }
 
 // Policy is a reusable Access policy (id + name).

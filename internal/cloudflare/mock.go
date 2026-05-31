@@ -60,7 +60,12 @@ func (m *MockClient) CreateAccessApp(ctx context.Context, accountID string, req 
 	if v, ok := m.Responses["CreateAccessApp"].(string); ok {
 		return v, nil
 	}
-	return "", nil
+	return "new-app-id", nil
+}
+
+func (m *MockClient) UpdateAccessApp(ctx context.Context, accountID, appID string, req UpdateAccessAppRequest) error {
+	m.record("UpdateAccessApp", accountID, appID, req)
+	return m.err("UpdateAccessApp")
 }
 
 func (m *MockClient) DeleteAccessApp(ctx context.Context, accountID, appID string) error {
@@ -111,7 +116,26 @@ func (m *MockClient) ListDNSRecords(ctx context.Context, zoneID, commentPrefix s
 	if err := m.err("ListDNSRecords"); err != nil {
 		return nil, err
 	}
+	key := "ListDNSRecords:" + zoneID
+	if v, ok := m.Responses[key].([]DNSRecord); ok {
+		return v, nil
+	}
 	if v, ok := m.Responses["ListDNSRecords"].([]DNSRecord); ok {
+		return v, nil
+	}
+	return nil, nil
+}
+
+func (m *MockClient) ListDNSRecordsByName(ctx context.Context, zoneID, hostname string) ([]DNSRecord, error) {
+	m.record("ListDNSRecordsByName", zoneID, hostname)
+	if err := m.err("ListDNSRecordsByName"); err != nil {
+		return nil, err
+	}
+	key := "ListDNSRecordsByName:" + zoneID + ":" + hostname
+	if v, ok := m.Responses[key].([]DNSRecord); ok {
+		return v, nil
+	}
+	if v, ok := m.Responses["ListDNSRecordsByName"].([]DNSRecord); ok {
 		return v, nil
 	}
 	return nil, nil

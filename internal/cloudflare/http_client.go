@@ -71,6 +71,17 @@ func (c *HTTPClient) do(ctx context.Context, method, path string, query url.Valu
 	return c.http.Do(req)
 }
 
+func (c *HTTPClient) UpdateAccessApp(ctx context.Context, accountID, appID string, req UpdateAccessAppRequest) error {
+	body := map[string]any{
+		"policies": []map[string]string{{"id": req.PolicyID}},
+	}
+	resp, err := c.do(ctx, http.MethodPut, "/accounts/"+accountID+"/access/apps/"+appID, nil, body)
+	if err != nil {
+		return err
+	}
+	return decodeEnvelope(resp, nil)
+}
+
 func (c *HTTPClient) CreateAccessApp(ctx context.Context, accountID string, req CreateAccessAppRequest) (string, error) {
 	body := map[string]any{
 		"name": FormatAccessAppName(req.Hostname),
@@ -188,12 +199,24 @@ func (c *HTTPClient) DeleteDNSRecord(ctx context.Context, zoneID, recordID strin
 	return decodeEnvelope(resp, nil)
 }
 
+func (c *HTTPClient) ListDNSRecordsByName(ctx context.Context, zoneID, hostname string) ([]DNSRecord, error) {
+	return listDNSRecords(ctx, c, zoneID, hostname, false)
+}
+
 func (c *HTTPClient) ListDNSRecords(ctx context.Context, zoneID, commentPrefix string) ([]DNSRecord, error) {
+	return listDNSRecords(ctx, c, zoneID, commentPrefix, true)
+}
+
+func listDNSRecords(ctx context.Context, c *HTTPClient, zoneID, filter string, byComment bool) ([]DNSRecord, error) {
 	return paginate(ctx, func(page int) ([]DNSRecord, bool, error) {
 		q := url.Values{}
 		q.Set("page", fmt.Sprintf("%d", page))
 		q.Set("per_page", "50")
-		q.Set("comment.startswith", commentPrefix)
+		if byComment {
+			q.Set("comment.startswith", filter)
+		} else {
+			q.Set("name", filter)
+		}
 		resp, err := c.do(ctx, http.MethodGet, "/zones/"+zoneID+"/dns_records", q, nil)
 		if err != nil {
 			return nil, false, err
