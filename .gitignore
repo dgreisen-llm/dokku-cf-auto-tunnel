@@ -4,7 +4,7 @@
 *.dll
 *.so
 *.dylib
-/plugin/dokku-cf-auto-tunnel/bin/cf-auto-tunnel
+/plugin/cf-auto-tunnel/bin/cf-auto-tunnel
 
 # Test and coverage
 *.test

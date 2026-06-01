@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const prodBinary = "/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel"
+const prodBinary = "/var/lib/dokku/plugins/available/cf-auto-tunnel/bin/cf-auto-tunnel"
 
 func Test_wrappers_where_shellcheck_run_expect_no_warnings_on_all_files(t *testing.T) {
 	if _, err := exec.LookPath("shellcheck"); err != nil {
@@ -93,7 +93,7 @@ func Test_wrapper_trigger_post_delete_where_invoked_expect_binary_called_with_in
 
 func repoPluginRoot(t *testing.T) string {
 	t.Helper()
-	return filepath.Join("..", "..", "plugin", "dokku-cf-auto-tunnel")
+	return filepath.Join("..", "..", "plugin", "cf-auto-tunnel")
 }
 
 func runRewrittenWrapper(t *testing.T, relPath string, args ...string) []string {

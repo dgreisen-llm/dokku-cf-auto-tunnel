@@ -56,7 +56,7 @@ func Gather(ctx context.Context, r Runner, opts GatherOptions) (payload.DesiredS
 }
 
 func gatherApp(ctx context.Context, r Runner, app, defaultPolicy string) ([]payload.Entry, error) {
-	stateRaw, err := configGet(ctx, r, app, configKeyState)
+	stateRaw, err := ConfigGet(ctx, r, app, configKeyState)
 	if err != nil {
 		return nil, err
 	}
@@ -68,13 +68,13 @@ func gatherApp(ctx context.Context, r Runner, app, defaultPolicy string) ([]payl
 		return nil, fmt.Errorf("%w for app %s: %v", ErrAppInvalidState, app, err)
 	}
 
-	policyRaw, err := configGet(ctx, r, app, configKeyPolicy)
+	policyRaw, err := ConfigGet(ctx, r, app, configKeyPolicy)
 	if err != nil {
 		return nil, err
 	}
 	policy := strings.TrimSpace(policyRaw)
 
-	hostRaw, err := configGet(ctx, r, app, configKeyHost)
+	hostRaw, err := ConfigGet(ctx, r, app, configKeyHost)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func resolveHostnames(ctx context.Context, r Runner, app, hostOverride string) (
 	if hostOverride != "" {
 		return splitHosts(hostOverride), nil
 	}
-	out, err := r.Run(ctx, "domains:report", app, "--domains-app")
+	out, err := r.Run(ctx, "domains:report", app, "--domains-app-vhosts")
 	if err != nil {
 		return nil, err
 	}
@@ -145,10 +145,6 @@ func splitHosts(raw string) []string {
 		}
 	}
 	return hosts
-}
-
-func configGet(ctx context.Context, r Runner, app, key string) (string, error) {
-	return r.Run(ctx, "config:get", app, key)
 }
 
 func parseAppsList(out string) []string {

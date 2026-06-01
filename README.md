@@ -35,12 +35,12 @@ management via the dashboard (not “locally configured” ingress only).
    ```bash
    sudo mkdir -p /var/lib/dokku/plugins/available
    sudo git clone https://github.com/dgreisen-llm/dokku-cf-auto-tunnel.git \
-     /var/lib/dokku/plugins/available/dokku-cf-auto-tunnel
+     /var/lib/dokku/plugins/available/cf-auto-tunnel
    dokku plugin:install cf-auto-tunnel
    ```
 
 2. Install the cross-compiled binary for your architecture into
-   `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel`
+   `/var/lib/dokku/plugins/available/cf-auto-tunnel/bin/cf-auto-tunnel`
    (from GitHub Releases when published, or `GOOS=linux GOARCH=amd64 go build -o … ./cmd/cf-auto-tunnel`).
 
 3. Configure plugin-global settings using **one** source per key (never both):

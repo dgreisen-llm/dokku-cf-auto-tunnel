@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Dokku invokes plugins as the dokku user; the global config file is root 0600.
+set -eo pipefail
+PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="${PLUGIN_ROOT}/bin/cf-auto-tunnel"
+if [ "$(id -u)" -eq 0 ]; then
+  exec "${BIN}" "$@"
+fi
+exec sudo -n "${BIN}" "$@"

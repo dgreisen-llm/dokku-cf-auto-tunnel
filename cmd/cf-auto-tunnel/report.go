@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokku"
 )
 
 // ErrAppNotFound means the named Dokku app does not exist.
@@ -124,7 +126,7 @@ func (rt *Runtime) inspectApp(ctx context.Context, app string) (appReport, error
 		return appReport{}, ErrAppNotFound
 	}
 
-	stateRaw, err := rt.Runner.Run(ctx, "config:get", app, "CF_AUTO_TUNNEL_STATE")
+	stateRaw, err := dokku.ConfigGet(ctx, rt.Runner, app, "CF_AUTO_TUNNEL_STATE")
 	if err != nil {
 		return appReport{}, err
 	}
@@ -134,13 +136,13 @@ func (rt *Runtime) inspectApp(ctx context.Context, app string) (appReport, error
 	}
 	rep := appReport{App: app, State: stateStr}
 
-	policy, err := rt.Runner.Run(ctx, "config:get", app, "CF_AUTO_TUNNEL_POLICY")
+	policy, err := dokku.ConfigGet(ctx, rt.Runner, app, "CF_AUTO_TUNNEL_POLICY")
 	if err != nil {
 		return appReport{}, err
 	}
 	rep.Policy = strings.TrimSpace(policy)
 
-	hostOverride, err := rt.Runner.Run(ctx, "config:get", app, "CF_AUTO_TUNNEL_HOST")
+	hostOverride, err := dokku.ConfigGet(ctx, rt.Runner, app, "CF_AUTO_TUNNEL_HOST")
 	if err != nil {
 		return appReport{}, err
 	}
@@ -165,7 +167,7 @@ func (rt *Runtime) resolveReportHosts(ctx context.Context, app, hostOverride str
 	if hostOverride != "" {
 		return splitReportHosts(hostOverride), nil
 	}
-	out, err := rt.Runner.Run(ctx, "domains:report", app, "--domains-app")
+	out, err := rt.Runner.Run(ctx, "domains:report", app, "--domains-app-vhosts")
 	if err != nil {
 		return nil, err
 	}
