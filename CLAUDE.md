@@ -31,8 +31,9 @@ The project is **one Go binary** with a clean internal split:
     `internal/lock/` — supporting primitives.
   - `cmd/cf-auto-tunnel/` — argv dispatch, `main()`.
 
-- **`dokku-cf-auto-tunnel`** is the Dokku plugin directory at
-  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/`. The
+- **`cf-auto-tunnel`** is the Dokku plugin directory at
+  `/var/lib/dokku/plugins/available/cf-auto-tunnel/` (repository:
+  `dokku-cf-auto-tunnel`). The
   `commands` file, `subcommands/*`, and `triggers/*` are all **2-line
   shell `exec` wrappers** that call the binary with the appropriate
   subcommand — no logic, nothing to test beyond `shellcheck`-clean.

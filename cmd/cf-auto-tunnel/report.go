@@ -171,13 +171,7 @@ func (rt *Runtime) resolveReportHosts(ctx context.Context, app, hostOverride str
 	if err != nil {
 		return nil, err
 	}
-	var domains []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			domains = append(domains, line)
-		}
-	}
+	domains := dokku.ParseDomainsReport(out)
 	if len(domains) == 0 {
 		return nil, nil
 	}

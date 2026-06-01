@@ -5,5 +5,5 @@ import (
 )
 
 func main() {
-	os.Exit(runMain(os.Args[1:]))
+	os.Exit(runMain(stripPluginCommandTokens(os.Args[1:])))
 }

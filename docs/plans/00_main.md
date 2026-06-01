@@ -146,7 +146,7 @@ subcommand. There is **no logic in Bash anywhere in the project**:
 
 ```bash
 #!/usr/bin/env bash
-exec /var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel \
+exec /var/lib/dokku/plugins/available/cf-auto-tunnel/bin/cf-auto-tunnel \
     internal-trigger post-create "$@"
 ```
 
@@ -161,11 +161,12 @@ to add a subcommand to the Go binary and call that instead.
   `managed-by:cf-auto-tunnel`. These do not change if a second-platform
   marshaller is added later — the binary remains the sole owner of
   resources it created across all platforms.
-- **`dokku-cf-auto-tunnel`** is the repository name, the Dokku plugin
-  directory name, and the plugin-data path stem
+- **`dokku-cf-auto-tunnel`** is the Git repository name; the Dokku plugin
+  directory on disk is **`cf-auto-tunnel`**
+  (`/var/lib/dokku/plugins/available/cf-auto-tunnel/`). Plugin-global data
+  uses the `cf-auto-tunnel` stem
   (`/var/lib/dokku/data/cf-auto-tunnel/`,
-  `/var/lib/dokku/config/cf-auto-tunnel/`). One stem for both since the
-  plugin *is* the GitHub-published artifact.
+  `/var/lib/dokku/config/cf-auto-tunnel/`).
 
 ### The reconciliation model (this is the core)
 
@@ -555,11 +556,10 @@ runner) and Forgejo Actions on the self-hosted runner. MIT license.
 
 **Two names, two roles:**
 
-- **`dokku-cf-auto-tunnel`** — the **repository** and the **Dokku plugin
-  directory** (same name). On GitHub it's
-  `github.com/<org>/dokku-cf-auto-tunnel`; on a Dokku host the plugin
-  directory installs to
-  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/` (containing
+- **`dokku-cf-auto-tunnel`** — the **repository** on GitHub
+  (`github.com/<org>/dokku-cf-auto-tunnel`). The **Dokku plugin directory** is
+  **`cf-auto-tunnel`**, installed to
+  `/var/lib/dokku/plugins/available/cf-auto-tunnel/` (containing
   `plugin.toml`, the `commands` file, `subcommands/*` and `triggers/*`
   exec wrappers, and the binary in `bin/`). The user-facing command
   surface is `dokku cf-auto-tunnel:set <app> private`, etc.
@@ -575,7 +575,7 @@ runner) and Forgejo Actions on the self-hosted runner. MIT license.
 The Go binary **cross-compiles** (`GOOS`/`GOARCH`) to arm64 (Pi/`ouroboros`)
 and amd64; releases ship both via GitHub Releases. The Dokku plugin
 installer pulls the right architecture's binary into
-`/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/cf-auto-tunnel`.
+`/var/lib/dokku/plugins/available/cf-auto-tunnel/bin/cf-auto-tunnel`.
 
 ### Concrete testing requirements (derived from testing-principles.md)
 
@@ -708,7 +708,7 @@ Initialise the repo:
   - `internal/pluginconfig/` — the dual-source plugin-global config
     loader (file + Dokku properties store).
   - `internal/lock/` — the `flock(2)` advisory lock wrapper.
-  - `plugin/dokku-cf-auto-tunnel/` — the Dokku plugin's installable
+  - `plugin/cf-auto-tunnel/` — the Dokku plugin's installable
     directory. Contains `plugin.toml` (Dokku plugin metadata), and the
     full set of hook wrappers in their **final form** (2-line `exec`
     scripts; written here, not later, so `shellcheck` has real files
@@ -762,7 +762,7 @@ before feature work.
 
 Add a lint script (`bin/lint`) and config running `gofmt -l .` (fail on
 unformatted), `go vet ./...`, and `golangci-lint run`, plus `shellcheck` on
-the plugin hook wrappers (`plugin/dokku-cf-auto-tunnel/commands`,
+the plugin hook wrappers (`plugin/cf-auto-tunnel/commands`,
 `subcommands/*`, `triggers/*`). The wrappers should be trivial enough to
 pass `shellcheck` cleanly without disables. *Untestable chore.*
 
@@ -1351,7 +1351,7 @@ trigger context.
 
 Implement the binary-side `internal-trigger <event-name> [<app>]`
 subcommand that the plugin's hook wrappers exec into. The wrapper
-*files* already exist in `plugin/dokku-cf-auto-tunnel/` (created in
+*files* already exist in `plugin/cf-auto-tunnel/` (created in
 the scaffold commit so `shellcheck` had real files from the start).
 This task is where the wrappers actually do something: the binary's
 `internal-trigger` handler runs the same gather-and-sync path the
@@ -1419,7 +1419,9 @@ Write the public README. Required sections:
 
 - **Install** — installing the Dokku plugin, getting the right
   cross-compiled `cf-auto-tunnel` binary into
-  `/var/lib/dokku/plugins/available/dokku-cf-auto-tunnel/bin/`, setting
+  `/var/lib/dokku/plugins/available/cf-auto-tunnel/bin/`, a passwordless
+  `sudoers.d` entry so the `dokku` user can exec the binary as root (0600
+  config), and setting
   up the plugin-global config — either the `KEY=value` file at
   `/var/lib/dokku/data/cf-auto-tunnel/config` (mode 0600 root:root,
   Ansible-templatable) **or** via `dokku cf-auto-tunnel:config:set`

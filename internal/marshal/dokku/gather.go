@@ -68,13 +68,13 @@ func gatherApp(ctx context.Context, r Runner, app, defaultPolicy string) ([]payl
 		return nil, fmt.Errorf("%w for app %s: %v", ErrAppInvalidState, app, err)
 	}
 
-	policyRaw, err := ConfigGet(ctx, r, app, configKeyPolicy)
+	policyRaw, err := configGetOptional(ctx, r, app, configKeyPolicy)
 	if err != nil {
 		return nil, err
 	}
 	policy := strings.TrimSpace(policyRaw)
 
-	hostRaw, err := ConfigGet(ctx, r, app, configKeyHost)
+	hostRaw, err := configGetOptional(ctx, r, app, configKeyHost)
 	if err != nil {
 		return nil, err
 	}
@@ -159,14 +159,12 @@ func parseAppsList(out string) []string {
 	return apps
 }
 
+// ParseDomainsReport splits dokku domains:report --domains-app-vhosts output
+// (space-separated vhosts on one line) into hostnames.
+func ParseDomainsReport(out string) []string {
+	return strings.Fields(strings.TrimSpace(out))
+}
+
 func parseDomainsReport(out string) []string {
-	var domains []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		domains = append(domains, line)
-	}
-	return domains
+	return ParseDomainsReport(out)
 }

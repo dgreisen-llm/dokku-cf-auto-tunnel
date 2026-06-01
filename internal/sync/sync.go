@@ -252,7 +252,7 @@ func phase2Included(p hostPlan, phase1OK map[string]bool, report *Report) bool {
 		return false
 	}
 	if p.want.State == payload.StatePrivate && (p.phase1CreateAccess || p.phase1UpdateAccessPolicy) {
-		if !p.inIngress {
+		if p.phase1CreateAccess {
 			return phase1OK[p.hostname]
 		}
 		return true

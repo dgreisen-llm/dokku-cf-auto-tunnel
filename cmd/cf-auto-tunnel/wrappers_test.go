@@ -47,14 +47,7 @@ func Test_wrapper_subcommand_set_where_invoked_expect_binary_called_with_cf_auto
 	}
 }
 
-func Test_wrapper_subcommand_set_where_dokku_passes_plugin_colon_command_expect_colon_token_stripped_from_binary_argv(t *testing.T) {
-	got := runPluginWrapper(t, filepath.Join("subcommands", "set"), "cf-auto-tunnel:set", "myapp", "public")
-	if len(got) < 3 || got[0] != "set" || got[1] != "myapp" || got[2] != "public" {
-		t.Fatalf("argv=%v", got)
-	}
-}
-
-func Test_wrapper_libexec_where_dokku_passes_plugin_colon_command_expect_colon_token_stripped_from_binary_argv(t *testing.T) {
+func Test_wrapper_libexec_where_dokku_passes_plugin_colon_command_expect_colon_token_forwarded_to_binary(t *testing.T) {
 	root, record := setupTestPlugin(t)
 	libexec := filepath.Join(root, "libexec", "cf-auto-tunnel-run")
 	cmd := exec.Command(libexec, "set", "cf-auto-tunnel:set", "myapp", "private")
@@ -63,8 +56,8 @@ func Test_wrapper_libexec_where_dokku_passes_plugin_colon_command_expect_colon_t
 		t.Fatalf("libexec: %v\n%s", err, out)
 	}
 	got := readRecordedArgv(t, record)
-	if len(got) < 3 || got[0] != "set" || got[1] != "myapp" || got[2] != "private" {
-		t.Fatalf("argv=%v", got)
+	if len(got) < 4 || got[0] != "set" || got[1] != "cf-auto-tunnel:set" || got[2] != "myapp" || got[3] != "private" {
+		t.Fatalf("libexec forwards argv unchanged; strip is in Go main: %v", got)
 	}
 }
 

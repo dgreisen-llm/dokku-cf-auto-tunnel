@@ -151,11 +151,6 @@ func assertSecureConfigFile(path string, info os.FileInfo) error {
 	return nil
 }
 
-// RequiresRootOwnershipForTest exposes requiresRootOwnership for tests.
-func RequiresRootOwnershipForTest(path string) bool {
-	return requiresRootOwnership(path)
-}
-
 // requiresRootOwnership is true for installed Dokku paths (not test temp dirs).
 func requiresRootOwnership(path string) bool {
 	p := filepath.Clean(path)

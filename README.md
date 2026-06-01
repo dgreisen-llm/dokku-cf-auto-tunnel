@@ -43,7 +43,21 @@ management via the dashboard (not “locally configured” ingress only).
    `/var/lib/dokku/plugins/available/cf-auto-tunnel/bin/cf-auto-tunnel`
    (from GitHub Releases when published, or `GOOS=linux GOARCH=amd64 go build -o … ./cmd/cf-auto-tunnel`).
 
-3. Configure plugin-global settings using **one** source per key (never both):
+3. Allow the `dokku` user to read root-only plugin config. Dokku runs hooks as
+   `dokku`, but the config file must be mode `0600` root-owned, so the plugin
+   wrapper escalates with passwordless sudo:
+
+   ```bash
+   sudo tee /etc/sudoers.d/dokku-cf-auto-tunnel <<'EOF'
+   dokku ALL=(root) NOPASSWD: /var/lib/dokku/plugins/available/cf-auto-tunnel/bin/cf-auto-tunnel
+   EOF
+   sudo chmod 0440 /etc/sudoers.d/dokku-cf-auto-tunnel
+   ```
+
+   Without this, post-create / set / reconcile hooks exit non-zero and never run
+   the reconciler (you will see `sudo: a password is required` in Dokku logs).
+
+4. Configure plugin-global settings using **one** source per key (never both):
 
    **Option A — config file** (Ansible-friendly), mode **exactly `0600`**, root-owned:
 
@@ -67,7 +81,7 @@ management via the dashboard (not “locally configured” ingress only).
    dokku cf-auto-tunnel:config:set DEFAULT_POLICY_UUID <policy-uuid>
    ```
 
-4. Create reusable Access policies once in the Cloudflare dashboard (e.g. `household`).
+5. Create reusable Access policies once in the Cloudflare dashboard (e.g. `household`).
    This tool **references** policies by name or UUID; it does not edit policy membership.
 
 ## The three states
@@ -128,6 +142,11 @@ On every reconcile, `cf-auto-tunnel` owns:
 Present-but-not-desired **owned** resources are removed. Foreign DNS on a desired
 hostname causes a **loud per-host failure** — never overwrite.
 
+**Self-healing limits:** if an Access app’s policy was manually detached and the
+list API returns an empty `policies` array, reconcile treats policy attachment as
+unknown and does not re-attach (availability gap, not exposure). Policy drift is
+re-applied only when the list response includes policy IDs that differ from desired.
+
 ## What this tool does not do
 
 - Install or run `cloudflared` (assumed already connected to your tunnel)
@@ -147,6 +166,7 @@ Run against a real test zone and Dokku host (not CI):
 - [ ] Second concurrent `dokku cf-auto-tunnel:reconcile`: exits busy naming holding PID
 - [ ] Tunnel configurations `PUT` round-trip visible in dashboard ingress list
 - [ ] Config file mode not `0600`: binary refuses with clear error
+- [ ] After `dokku apps:create`, post-create trigger runs reconcile (sudoers installed)
 
 ## Development
 
@@ -158,8 +178,9 @@ go test ./...
 
 ## Names
 
-- **`dokku-cf-auto-tunnel`** — repository and Dokku plugin directory.
-- **`cf-auto-tunnel`** — binary and Cloudflare ownership namespace.
+- **`dokku-cf-auto-tunnel`** — Git repository (`github.com/dgreisen-llm/dokku-cf-auto-tunnel`).
+- **`cf-auto-tunnel`** — Dokku plugin directory on disk (`plugins/available/cf-auto-tunnel`),
+  binary name, and Cloudflare ownership namespace.
 
 ## Community plugin list
 

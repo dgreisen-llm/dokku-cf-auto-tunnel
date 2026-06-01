@@ -11,6 +11,7 @@ import (
 
 	cfat "github.com/dgreisen-llm/dokku-cf-auto-tunnel/cmd/cf-auto-tunnel"
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokku"
+	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokkutest"
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/pluginconfig"
 )
 
@@ -40,7 +41,7 @@ func (r *testRunner) Run(ctx context.Context, args ...string) (string, error) {
 		if v, ok := r.config[k]; ok {
 			return v, nil
 		}
-		return "", dokku.ExitError(1)
+		return "", dokkutest.ExitError(1)
 	case "config:set":
 		return "", nil
 	case "domains:report":
@@ -48,7 +49,7 @@ func (r *testRunner) Run(ctx context.Context, args ...string) (string, error) {
 			return "", fmt.Errorf("domains:report: want --domains-app-vhosts, got %v", args)
 		}
 		d := r.domains[args[1]]
-		return strings.Join(d, "\n"), nil
+		return strings.Join(d, " "), nil
 	default:
 		return "", fmt.Errorf("unexpected %v", args)
 	}

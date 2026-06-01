@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokku"
+	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokkutest"
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/payload"
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/pluginconfig"
 )
@@ -43,7 +44,7 @@ func (f *fakeRunner) Run(ctx context.Context, args ...string) (string, error) {
 		k := args[1] + ":" + args[2]
 		v, ok := f.config[k]
 		if !ok {
-			return "", dokku.ExitError(1)
+			return "", dokkutest.ExitError(1)
 		}
 		return v, nil
 	case "domains:report":
@@ -52,7 +53,7 @@ func (f *fakeRunner) Run(ctx context.Context, args ...string) (string, error) {
 		}
 		app := args[1]
 		d := f.domains[app]
-		return strings.Join(d, "\n"), nil
+		return strings.Join(d, " "), nil
 	default:
 		return "", fmt.Errorf("unexpected dokku %v", args)
 	}

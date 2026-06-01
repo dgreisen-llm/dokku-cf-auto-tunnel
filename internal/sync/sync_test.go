@@ -128,6 +128,31 @@ func hostFromAccessNameForTest(name string) (string, bool) {
 	return strings.TrimPrefix(name, cloudflare.AccessAppNamePrefix), true
 }
 
+func Test_sync_where_public_to_private_in_ingress_and_access_create_fails_expect_host_omitted_from_phase2_PUT(t *testing.T) {
+	m := &failCreateOnHost{MockClient: cloudflare.NewMockClient(), hostname: "app.example.com"}
+	m.ProgramResponse("GetTunnelConfiguration", &cloudflare.TunnelConfiguration{
+		Ingress: []cloudflare.IngressRule{
+			{Hostname: "app.example.com", Service: "http://localhost:80"},
+			{Service: "http_status:404"},
+		},
+	})
+	m.ProgramResponse("ListDNSRecords:"+testZone, []cloudflare.DNSRecord{
+		{ID: "dns1", Name: "app.example.com", Comment: cloudflare.DNSCommentPrefix},
+	})
+	m.ProgramResponse("ListPolicies", []cloudflare.Policy{{ID: testPolicy}})
+
+	report, err := sync.Sync(context.Background(), payload.DesiredSet{Entries: []payload.Entry{privateEntry("app.example.com")}}, m, testOpts())
+	if !errors.Is(err, sync.ErrHostsFailed) {
+		t.Fatalf("err = %v, want ErrHostsFailed", err)
+	}
+	if report.Outcome("app.example.com") == nil {
+		t.Fatal("expected per-host error")
+	}
+	if sync.HostnameInPut(m.CallsSnapshot(), "app.example.com") {
+		t.Fatal("public→private with failed Access create must be omitted from PUT")
+	}
+}
+
 func Test_sync_where_existing_private_in_ingress_and_policy_update_fails_expect_host_still_in_phase2_PUT(t *testing.T) {
 	m := &failUpdateOnHost{MockClient: cloudflare.NewMockClient(), hostname: "app.example.com"}
 	const newPolicy = "pol-new"

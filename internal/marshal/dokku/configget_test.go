@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokku"
+	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokkutest"
 )
 
 type exitOneOnMissingRunner struct {
@@ -15,7 +16,7 @@ type exitOneOnMissingRunner struct {
 func (r exitOneOnMissingRunner) Run(ctx context.Context, args ...string) (string, error) {
 	if len(args) == 3 && args[0] == "config:get" {
 		if _, ok := r.config[args[1]+":"+args[2]]; !ok {
-			return "", dokku.ExitError(1)
+			return "", dokkutest.ExitError(1)
 		}
 		return r.config[args[1]+":"+args[2]], nil
 	}
