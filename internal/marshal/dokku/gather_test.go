@@ -21,9 +21,11 @@ type fakeRunner struct {
 	config  map[string]string // "app:KEY" -> value
 	domains map[string][]string
 	fail    map[string]error // command prefix -> error
+	calls   [][]string
 }
 
 func (f *fakeRunner) Run(ctx context.Context, args ...string) (string, error) {
+	f.calls = append(f.calls, append([]string(nil), args...))
 	key := strings.Join(args, " ")
 	if err := f.fail[key]; err != nil {
 		return "", err
@@ -38,10 +40,15 @@ func (f *fakeRunner) Run(ctx context.Context, args ...string) (string, error) {
 		if len(args) != 3 {
 			return "", fmt.Errorf("config:get argv")
 		}
-		return f.config[args[1]+":"+args[2]], nil
+		k := args[1] + ":" + args[2]
+		v, ok := f.config[k]
+		if !ok {
+			return "", dokku.ExitError(1)
+		}
+		return v, nil
 	case "domains:report":
-		if len(args) < 2 {
-			return "", fmt.Errorf("domains:report argv")
+		if len(args) != 3 || args[2] != "--domains-app-vhosts" {
+			return "", fmt.Errorf("domains:report argv: want --domains-app-vhosts, got %v", args)
 		}
 		app := args[1]
 		d := f.domains[app]
@@ -329,6 +336,45 @@ func Test_Gather_where_dokku_apps_list_fails_expect_framework_error(t *testing.T
 	_, err := dokku.Gather(context.Background(), r, dokku.GatherOptions{Paths: paths})
 	if err == nil || !strings.Contains(err.Error(), "dokku unavailable") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func Test_Gather_where_optional_config_keys_are_absent_with_dokku_exit_1_expect_gather_succeeds(t *testing.T) {
+	paths := testPaths(t, "")
+	r := &fakeRunner{
+		apps: []string{"myapp"},
+		config: map[string]string{
+			"myapp:CF_AUTO_TUNNEL_STATE": "public",
+		},
+		domains: map[string][]string{"myapp": {"myapp.example.com"}},
+	}
+	ds := gather(t, r, paths)
+	if len(ds.Entries) != 1 || ds.Entries[0].Hostname != "myapp.example.com" {
+		t.Fatalf("entries = %+v", ds.Entries)
+	}
+}
+
+func Test_Gather_where_domains_report_is_requested_expect_domains_app_vhosts_flag(t *testing.T) {
+	paths := testPaths(t, "")
+	r := &fakeRunner{
+		apps: []string{"myapp"},
+		config: map[string]string{
+			"myapp:CF_AUTO_TUNNEL_STATE": "public",
+		},
+		domains: map[string][]string{"myapp": {"myapp.example.com"}},
+	}
+	gather(t, r, paths)
+	var saw bool
+	for _, call := range r.calls {
+		if len(call) >= 1 && call[0] == "domains:report" {
+			saw = true
+			if len(call) != 3 || call[2] != "--domains-app-vhosts" {
+				t.Fatalf("domains:report call = %v", call)
+			}
+		}
+	}
+	if !saw {
+		t.Fatal("domains:report was not invoked")
 	}
 }
 

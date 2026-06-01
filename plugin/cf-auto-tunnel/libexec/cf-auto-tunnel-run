@@ -11,6 +11,10 @@ done
 set -- "${filtered[@]}"
 PLUGIN_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${PLUGIN_ROOT}/bin/cf-auto-tunnel"
+# Test harness sets CF_AUTO_TUNNEL_RECORD; production uses root via sudo for 0600 config.
+if [ -n "${CF_AUTO_TUNNEL_RECORD:-}" ]; then
+  exec "${BIN}" "$@"
+fi
 if [ "$(id -u)" -eq 0 ]; then
   exec "${BIN}" "$@"
 fi

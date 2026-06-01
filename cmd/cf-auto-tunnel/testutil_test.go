@@ -36,10 +36,17 @@ func (r *testRunner) Run(ctx context.Context, args ...string) (string, error) {
 	case "apps:list":
 		return strings.Join(r.apps, "\n"), nil
 	case "config:get":
-		return r.config[args[1]+":"+args[2]], nil
+		k := args[1] + ":" + args[2]
+		if v, ok := r.config[k]; ok {
+			return v, nil
+		}
+		return "", dokku.ExitError(1)
 	case "config:set":
 		return "", nil
 	case "domains:report":
+		if len(args) != 3 || args[2] != "--domains-app-vhosts" {
+			return "", fmt.Errorf("domains:report: want --domains-app-vhosts, got %v", args)
+		}
 		d := r.domains[args[1]]
 		return strings.Join(d, "\n"), nil
 	default:

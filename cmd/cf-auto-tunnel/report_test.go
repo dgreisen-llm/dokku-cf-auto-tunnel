@@ -95,6 +95,51 @@ func Test_report_where_no_apps_exist_expect_friendly_empty_message(t *testing.T)
 	}
 }
 
+func Test_report_where_optional_policy_and_host_keys_are_absent_with_dokku_exit_1_expect_report_succeeds(t *testing.T) {
+	r := &testRunner{
+		apps: []string{"myapp"},
+		config: map[string]string{
+			"myapp:CF_AUTO_TUNNEL_STATE": "public",
+		},
+		domains: map[string][]string{"myapp": {"forgejo.example.com"}},
+	}
+	rt := newTestRuntime(t, r)
+	code, out, errOut := runRT(t, rt, []string{"report", "myapp"})
+	if code != 0 {
+		t.Fatalf("code=%d errOut=%q", code, errOut)
+	}
+	if !strings.Contains(out, "state: public") || !strings.Contains(out, "forgejo.example.com") {
+		t.Fatalf("out=%q", out)
+	}
+}
+
+func Test_report_where_resolving_hosts_expect_domains_app_vhosts_flag(t *testing.T) {
+	r := &testRunner{
+		apps: []string{"myapp"},
+		config: map[string]string{
+			"myapp:CF_AUTO_TUNNEL_STATE": "public",
+		},
+		domains: map[string][]string{"myapp": {"myapp.example.com"}},
+	}
+	rt := newTestRuntime(t, r)
+	code, _, errOut := runRT(t, rt, []string{"report", "myapp"})
+	if code != 0 {
+		t.Fatalf("code=%d errOut=%q", code, errOut)
+	}
+	var saw bool
+	for _, call := range r.calls {
+		if len(call) >= 1 && call[0] == "domains:report" {
+			saw = true
+			if len(call) != 3 || call[2] != "--domains-app-vhosts" {
+				t.Fatalf("domains:report call = %v", call)
+			}
+		}
+	}
+	if !saw {
+		t.Fatal("domains:report was not invoked")
+	}
+}
+
 func Test_report_where_format_json_flag_set_expect_machine_readable_output(t *testing.T) {
 	r := &testRunner{
 		apps: []string{"myapp"},

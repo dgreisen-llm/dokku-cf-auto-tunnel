@@ -3,19 +3,10 @@ package dokku_test
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"testing"
 
 	"github.com/dgreisen-llm/dokku-cf-auto-tunnel/internal/marshal/dokku"
 )
-
-func dokkuExitErr(code int) error {
-	cmd := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code))
-	if err := cmd.Run(); err != nil {
-		return err
-	}
-	return fmt.Errorf("expected exit %d", code)
-}
 
 type exitOneOnMissingRunner struct {
 	config map[string]string
@@ -24,7 +15,7 @@ type exitOneOnMissingRunner struct {
 func (r exitOneOnMissingRunner) Run(ctx context.Context, args ...string) (string, error) {
 	if len(args) == 3 && args[0] == "config:get" {
 		if _, ok := r.config[args[1]+":"+args[2]]; !ok {
-			return "", dokkuExitErr(1)
+			return "", dokku.ExitError(1)
 		}
 		return r.config[args[1]+":"+args[2]], nil
 	}

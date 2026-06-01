@@ -23,6 +23,7 @@ golangci-lint run ./...
 echo "==> shellcheck (plugin hooks)"
 shellcheck \
   "${PLUGIN}/commands" \
+  "${PLUGIN}/libexec/cf-auto-tunnel-run" \
   "${PLUGIN}"/subcommands/* \
   "${PLUGIN}"/triggers/*
 
